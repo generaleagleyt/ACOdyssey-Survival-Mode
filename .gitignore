@@ -1,0 +1,13 @@
+# Build output and release zips
+build/
+dist/
+
+# Downloaded libraries (scripts/fetch-deps.ps1 gets them)
+external/
+
+# Local only: research tools, game data, developer notes
+tools/
+DEVNOTES.md
+CHANGELOG.txt
+FIRST-BUILD-PLAN.md
+RESEARCH-AND-PLAN.md

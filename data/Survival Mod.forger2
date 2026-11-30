@@ -1,0 +1,121 @@
+{
+	"Format": "ForgerPatch2",
+	"GameEXE": "ACOdyssey",
+	"CollectionTitle": "Survival Mod",
+	"CollectionVersion": 2,
+	"CollectionID": "SurvivalMod",
+	"Patches": [
+		{
+			"PatchTitle": "Food is a Quest Item (experimental)",
+			"PatchDescription": "Moves food from Trade Goods to Quest Items, so \"Sell trade goods\" no longer sells it",
+			"PatchID": "SurvivalMod FoodQuestItems",
+			"PatchVersion": 1,
+			"Targets": [
+				{
+					"File": "DataPC_patch_01.forge",
+					"FileID": 1847213618,
+					"Edits": [
+						{
+							"OffsetHex": "30BF5",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "306FB",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "31BDC",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "31DD4",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "315DE",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "32CB9",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "31ED0",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "312DF",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "31CD8",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "320C5",
+							"Data": "129CE5036D000000"
+						},
+						{
+							"OffsetHex": "32DB5",
+							"Data": "129CE5036D000000"
+						}
+					]
+				}
+			]
+		},
+		{
+			"PatchTitle": "More food in containers",
+			"PatchDescription": "Ordinary containers: food weight 100 -> 300, header weight 9000 -> 1000 (fewer drachmae, more items)",
+			"PatchID": "SurvivalMod ContainerFood",
+			"PatchVersion": 2,
+			"Targets": [
+				{
+					"File": "DataPC_patch_01.forge",
+					"FileID": 1643645961392,
+					"Edits": [
+						{
+							"OffsetHex": "7C",
+							"Data": "E8030000"
+						},
+						{
+							"OffsetHex": "F18",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "1666",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "17DC",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "7CA",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "2216",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "1952",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "108E",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "2678",
+							"Data": "2C010000"
+						},
+						{
+							"OffsetHex": "2502",
+							"Data": "2C010000"
+						}
+					]
+				}
+			]
+		}
+	]
+}

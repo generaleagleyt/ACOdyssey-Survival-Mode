@@ -1,7 +1,6 @@
 # AC Odyssey Survival Mod: research and plan
 
-Date: 2026-11-27. Game: Steam, version 1.5.6.
-Research folder: `F:\SteamLibrary\steamapps\common\Assassins Creed Odyssey\modding\resources`
+Game: Steam, version 1.5.6.
 
 ACO - Assassin's Creed: Odyssey
 
@@ -14,9 +13,9 @@ Existing ACO mods show that everything the survival mod needs has already been d
 - **Adding and removing items by ID through the game's own routines** (Hash Item Remover, Misthios Forge, the Cheat Engine tables).
 - **Editing loot tables and merchant stock as game data, shipped as a separate patch file** (Gameplay Redux). That's the route to real food in chests and shops.
 
-~~One thing is still unknown: whether a brand-new item type can be added.~~ **Update (same day): we may not need to create items at all. ACO already has about 20 food items in its data, and its loot tables already drop them.** See "Data findings" below.
+**ACO already has about 20 food items in its data, and its loot tables already drop them.** See "Data findings" below.
 
-## Data findings (2026-11-27, second session)
+## Data findings
 
 ### How the game's data is organised
 

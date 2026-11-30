@@ -11,3 +11,7 @@ DEVNOTES.md
 CHANGELOG.txt
 FIRST-BUILD-PLAN.md
 RESEARCH-AND-PLAN.md
+
+# Texts that ship inside the release zip (they go to Nexus, not GitHub)
+release/README.txt
+release/ForgerPatches/

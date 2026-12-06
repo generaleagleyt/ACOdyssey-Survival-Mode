@@ -2,14 +2,14 @@
 	"Format": "ForgerPatch2",
 	"GameEXE": "ACOdyssey",
 	"CollectionTitle": "Survival Mod",
-	"CollectionVersion": 2,
+	"CollectionVersion": 4,
 	"CollectionID": "SurvivalMod",
 	"Patches": [
 		{
 			"PatchTitle": "Food is a Quest Item (experimental)",
-			"PatchDescription": "Moves food from Trade Goods to Quest Items, so \"Sell trade goods\" no longer sells it",
+			"PatchDescription": "Moves food from Trade Goods to Quest Items, so \"Sell trade goods\" no longer sells it. Rotten Meat stays a trade good, so it can be sold off",
 			"PatchID": "SurvivalMod FoodQuestItems",
-			"PatchVersion": 1,
+			"PatchVersion": 2,
 			"Targets": [
 				{
 					"File": "DataPC_patch_01.forge",
@@ -57,7 +57,7 @@
 						},
 						{
 							"OffsetHex": "32DB5",
-							"Data": "129CE5036D000000"
+							"Data": "41B42EACE8000000"
 						}
 					]
 				}
@@ -112,6 +112,24 @@
 						{
 							"OffsetHex": "2502",
 							"Data": "2C010000"
+						}
+					]
+				}
+			]
+		},
+		{
+			"PatchTitle": "Torch is a Quest Item",
+			"PatchDescription": "Moves the Torch item from Trade Goods to Quest Items, so \"Sell trade goods\" no longer sells it (for the Survival Mod's torches: holding T needs a Torch in your bag)",
+			"PatchID": "SurvivalMod TorchQuestItem",
+			"PatchVersion": 1,
+			"Targets": [
+				{
+					"File": "DataPC_patch_01.forge",
+					"FileID": 1847213618,
+					"Edits": [
+						{
+							"OffsetHex": "332A6",
+							"Data": "129CE5036D000000"
 						}
 					]
 				}

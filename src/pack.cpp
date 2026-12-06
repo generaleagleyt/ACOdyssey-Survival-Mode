@@ -23,6 +23,13 @@ void Configure(int slots, bool waterSkin, int sips) {
     Reset();
 }
 
+void SetLimits(int slots, bool waterSkin, int sips) {
+    g_slots = slots;
+    g_waterSkin = waterSkin;
+    g_maxSips = sips;
+    if (g_sips > g_maxSips) g_sips = g_maxSips;
+}
+
 void Reset() {
     g_items.clear();
     g_sips = g_maxSips;

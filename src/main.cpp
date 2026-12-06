@@ -7,26 +7,20 @@
 #include "log.h"
 #include "overlay.h"
 #include "saves.h"
+#include "gamepad.h"
 #include "input.h"
 #include "inventory.h"
 #include "effects.h"
+#include "fasttravel.h"
 #include "player.h"
-#include "gameevents.h"
-#include "objectlog.h"
+#include "survivalevents.h"
+#include "torches.h"
+#include "startup.h"
 #include "survival.h"
 
-#define SURVIVAL_VERSION "0.2.1"
+#define SURVIVAL_VERSION "0.3.0"
 
 namespace {
-
-HMODULE g_self = nullptr;
-
-std::wstring PluginDir() {
-    wchar_t path[MAX_PATH];
-    GetModuleFileNameW(g_self, path, MAX_PATH);
-    std::wstring p = path;
-    return p.substr(0, p.find_last_of(L"\\/") + 1);
-}
 
 std::wstring ExeName() {
     wchar_t path[MAX_PATH];
@@ -35,26 +29,8 @@ std::wstring ExeName() {
     return p.substr(p.find_last_of(L"\\/") + 1);
 }
 
-struct FindCtx {
-    DWORD pid;
-    HWND found;
-};
-
-BOOL CALLBACK FindGameWindow(HWND h, LPARAM lp) {
-    auto* ctx = reinterpret_cast<FindCtx*>(lp);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    RECT rc{};
-    if (pid == ctx->pid && IsWindowVisible(h) && !GetWindow(h, GW_OWNER) && GetClientRect(h, &rc) &&
-        rc.right - rc.left >= 640 && rc.bottom - rc.top >= 360) {
-        ctx->found = h;
-        return FALSE;
-    }
-    return TRUE;
-}
-
 DWORD WINAPI InitThread(LPVOID) {
-    const std::wstring dir = PluginDir();
+    const std::wstring dir = startup::PluginDir();
     // Log lines are buffered until a real game window exists (see log.h).
     LOG("Survival mod %s starting in %ls (process %lu)", SURVIVAL_VERSION, ExeName().c_str(), GetCurrentProcessId());
 
@@ -66,50 +42,48 @@ DWORD WINAPI InitThread(LPVOID) {
     }
 
     // Wait for a real game window (skips the launcher copy and the splash), up to 10 minutes.
-    FindCtx ctx{GetCurrentProcessId(), nullptr};
-    for (int i = 0; i < 2400 && !ctx.found; ++i) {
-        EnumWindows(FindGameWindow, reinterpret_cast<LPARAM>(&ctx));
-        if (!ctx.found) Sleep(250);
-    }
-    if (!ctx.found) return 0;  // launcher copy: exits without ever writing the log
+    const HWND gameWindow = startup::WaitForGameWindow();
+    if (!gameWindow) return 0;  // launcher copy: exits without ever writing the log
     logx::Commit(dir + L"Survival.log");
-    LOG("game window found (%p)", ctx.found);
+    LOG("game window found (%p)", gameWindow);
     Sleep(2000);  // let the game finish creating its renderer
 
-    if (cfg.eating) inventory::Init();
-    else LOG("inventory: eating disabled in Survival.ini ([Eating] Enabled=0)");
+    // Always set up, so [Eating] Enabled and [Effects] Enabled can be switched in the Mod Menu at once.
+    // At normal values they change nothing in the game.
+    startup::HookSetupLock hookLock;
+    inventory::Init();
     player::Init();
-    if (cfg.effects) input::Install();
-    if (cfg.effects && !effects::Init()) LOG("effects: no damage code found; low meters have no effect");
+    input::Install();  // Energy effects keep keys from the game
+    gamepad::Install();  // eat/drink combos on a gamepad
+    fasttravel::Install();
+    if (!effects::Init()) LOG("effects: no damage code found; low meters have no effect");
     bool watch[gameevents::kKindCount] = {};
-    watch[gameevents::MeditationStart] = watch[gameevents::MeditationEnd] = cfg.meditation;
-    watch[gameevents::PlayerDeath] = cfg.perSave && cfg.restoreOnDeath;
+    // Events whose settings can be switched on in the Mod Menu are always watched (cheap).
+    watch[gameevents::MeditationStart] = watch[gameevents::MeditationEnd] = true;
+    watch[gameevents::PlayerDeath] = cfg.perSave;
     watch[gameevents::Desynchronization] = true;  // logged only, to learn when the game sends it
     // The in-game menu hub (map, inventory...) is what the game calls "main menu".
-    watch[gameevents::MenuEnter] = watch[gameevents::MenuExit] = cfg.pauseInMenus || cfg.hudHideInMenus;
-    watch[gameevents::MainMenuEntered] = watch[gameevents::MainMenuExited] = cfg.pauseInMenus || cfg.hudHideInMenus;
+    // (Meters pause while one is open.)
+    watch[gameevents::MenuEnter] = watch[gameevents::MenuExit] = true;
+    watch[gameevents::MainMenuEntered] = watch[gameevents::MainMenuExited] = true;
     watch[gameevents::ReturnToTitle] = cfg.perSave;
     for (int k = gameevents::PageOpened; k <= gameevents::ExitedUIMenu; ++k) watch[k] = true;  // logged only
-    watch[gameevents::EscPageOpened] = watch[gameevents::EscPageClosed] = cfg.pauseInMenus || cfg.hudHideInMenus || cfg.objectLog;
-    watch[gameevents::PauseViewModelCreated] = cfg.objectLog;
-    watch[gameevents::ShopEnter] = watch[gameevents::ShopExit] = cfg.shop || cfg.pauseInMenus;
-    watch[gameevents::LoadingStarted] = watch[gameevents::LoadingEnded] = cfg.pauseInMenus || cfg.hudHideWhileLoading;
+    watch[gameevents::EscPageOpened] = watch[gameevents::EscPageClosed] = true;
+    watch[gameevents::ShopEnter] = watch[gameevents::ShopExit] = true;
+    watch[gameevents::LoadingStarted] = watch[gameevents::LoadingEnded] = true;
     for (int k = gameevents::FastTravelDone; k <= gameevents::LoadingIconBlocked; ++k) watch[k] = true;  // logged only
-    gameevents::Install(watch);
-    if (cfg.objectLog) {
-        // TestHost provides a stand-in base; in the game the bases come from known constructors.
-        auto testBase = reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(nullptr), "SurvivalTest_EventBase"));
-        objectlog::Install(testBase ? testBase : gameevents::BaseOf(gameevents::MeditationStart),
-                     testBase ? 0 : gameevents::BaseOf(gameevents::EscPageOpened),
-                     testBase ? 0 : gameevents::BaseOf(gameevents::PauseViewModelCreated));
-    }
+    watch[gameevents::WorldTransitionEnd] = true;  // the player has control again after a loading screen
+    gameevents::Install(gameevents::kSurvivalEvents, gameevents::kKindCount, watch);
+    torches::Install();  // torches as items (switched on and off by [Torches] Enabled)
     if (cfg.meditation && !(watch[gameevents::MeditationStart] && watch[gameevents::MeditationEnd]))
         LOG("meditation: detection is OFF (Energy only refills with the debug key)");
 
     const bool saveHooks = cfg.perSave && saves::Install(cfg.minSaveBytes, cfg.loadQuietMs);
-    survival::Init(cfg, dir, saveHooks);
+    survival::Init(cfg, dir, saveHooks, watch[gameevents::WorldTransitionEnd]);
 
-    if (!overlay::Install(nullptr, survival::Frame, cfg.hudFont)) {
+    const bool overlayOk = overlay::Install(nullptr, survival::Frame, cfg.hudFont);
+    hookLock.Release();
+    if (!overlayOk) {
         LOG("overlay could not be installed; meters are not shown");
         return 0;
     }
@@ -119,9 +93,19 @@ DWORD WINAPI InitThread(LPVOID) {
 
 }  // namespace
 
+// ---- ACO Mod Menu (optional; see include\ModMenuAPI.h). The texts are in plugins\ModMenu\Survival Mode.ini. ----
+extern "C" __declspec(dllexport) const char* ModMenu_ModVersion() { return SURVIVAL_VERSION; }
+extern "C" __declspec(dllexport) int ModMenu_GetSettings(const ModMenuSetting** out) {
+    const auto& list = config::Describe();
+    *out = list.data();
+    return static_cast<int>(list.size());
+}
+extern "C" __declspec(dllexport) void ModMenu_SettingChanged(const char* section, const char* key) {
+    survival::SettingChanged(section, key);
+}
+
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        g_self = module;
         DisableThreadLibraryCalls(module);
         if (HANDLE t = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr)) CloseHandle(t);
     }

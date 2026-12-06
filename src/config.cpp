@@ -4,16 +4,19 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <cwchar>
 #include <string>
 
+#include "PadButtons.h"
 #include "log.h"
 
 namespace config {
 namespace {
 
 const wchar_t* kDefaultIni =
-    L"; Survival mod for AC Odyssey. Restart the game after editing.\r\n"
+    L"; Survival mod for AC Odyssey. With the ACO Mod Menu installed, most settings can also be changed in the game\r\n"
+    L"; (Esc menu > MODS); they take effect at once. After editing this file by hand, restart the game.\r\n"
     L"; Positions/sizes in [HUD] are fractions of the screen (0.5 = middle).\r\n"
     L"\r\n"
     L"[General]\r\n"
@@ -38,12 +41,6 @@ const wchar_t* kDefaultIni =
     L"FoodHours=0.5\r\n"
     L"DrinkHours=0.5\r\n"
     L"EnergyHours=0.6\r\n"
-    L"\r\n"
-    L"[Start]\r\n"
-    L"; values (0-100) when no Survival.state exists yet\r\n"
-    L"Food=100\r\n"
-    L"Drink=100\r\n"
-    L"Energy=100\r\n"
     L"\r\n"
     L"[HUD]\r\n"
     L"Visible=1\r\n"
@@ -84,8 +81,11 @@ const wchar_t* kDefaultIni =
     L"HideInShops=0\r\n"
     L"; 1 = hide them on loading screens (the meters also pause there when PauseInMenus=1)\r\n"
     L"HideWhileLoading=1\r\n"
-    L"; the game doesn't always say when loading ends: once a loading screen has lasted this many seconds,\r\n"
-    L"; moving (W, A, S, D, Space, Shift or a mouse button) brings the bars back\r\n"
+    L"; after a loading screen the bars return this many seconds after the game gives you control back\r\n"
+    L"; (the game's own HUD appears a moment after that)\r\n"
+    L"LoadingEndDelay=1.5\r\n"
+    L"; only if the game's \"control is back\" signal can't be found: once a loading screen has lasted this many\r\n"
+    L"; seconds, the character walking (about a metre) brings the bars back\r\n"
     L"LoadingMinSeconds=3\r\n"
     L"; a font in C:\\Windows\\Fonts (e.g. segoeuib.ttf, georgiab.ttf) or a full path\r\n"
     L"Font=segoeuib.ttf\r\n"
@@ -99,6 +99,17 @@ const wchar_t* kDefaultIni =
     L"Enabled=1\r\n"
     L"EatKey=H\r\n"
     L"DrinkKey=J\r\n"
+    L"\r\n"
+    L"[Gamepad]\r\n"
+    L"; 1 = eat and drink with a gamepad: hold Hold, then press Eat or Drink (not in menus). While you hold Hold,\r\n"
+    L"; the game doesn't see the Eat and Drink buttons, so they don't do their usual thing.\r\n"
+    L"; Button names: A, B, X, Y, LB, RB, LT, RT, Back, Start, LS, RS (stick clicks: L3, R3), DpadUp, DpadDown, DpadLeft,\r\n"
+    L"; DpadRight (PlayStation names work too: Cross, Circle, L1, R2...). Hold=None = Eat and Drink alone (the game\r\n"
+    L"; then never sees those buttons).\r\n"
+    L"Enabled=1\r\n"
+    L"Hold=RS\r\n"
+    L"Eat=DpadLeft\r\n"
+    L"Drink=DpadRight\r\n"
     L"\r\n"
     L"[Meditation]\r\n"
     L"; 1 = meditating refills Energy\r\n"
@@ -148,6 +159,8 @@ const wchar_t* kDefaultIni =
     L"ExhaustedBlockKeys=LButton, RButton, F, 1, 2, 3, 4\r\n"
     L"\r\n"
     L"[Travel]\r\n"
+    L"; 0 = no fast travel: the game refuses it everywhere, as it does during some story missions\r\n"
+    L"AllowFastTravel=1\r\n"
     L"; 1 = fast travel costs Food, Drink and Energy by the distance on the map\r\n"
     L"Enabled=1\r\n"
     L"; your travel range grows with your level, from RangeKmAtLevel1 to RangeKmAtMaxLevel (km on the map)\r\n"
@@ -163,6 +176,13 @@ const wchar_t* kDefaultIni =
     L"; after arriving: seconds before the bars go down, and how long they take to go down\r\n"
     L"DrainDelaySeconds=1.5\r\n"
     L"DrainSeconds=2\r\n"
+    L"\r\n"
+    L"[Torches]\r\n"
+    L"; 1 = torches are real items: holding T only gives you a torch if a Torch is in your bag. Throwing or dropping\r\n"
+    L"; it takes one from the bag; picking a torch up from the ground puts one in; putting it away (T) keeps it.\r\n"
+    L"Enabled=1\r\n"
+    L"; 1 = show the game's \"+1 Torch\" pop-up when a picked-up torch goes into the bag\r\n"
+    L"Popup=1\r\n"
     L"\r\n"
     L"[Shop]\r\n"
     L"; 1 = in a merchant's shop the eat key buys one FoodItem and the drink key one DrinkItem into your bag,\r\n"
@@ -434,6 +454,18 @@ unsigned long long HexId(const wchar_t* sec, const wchar_t* key, unsigned long l
     return def;
 }
 
+// A gamepad button name (include\PadButtons.h); "None" = no button. A bad value keeps `def` (logged).
+unsigned PadButton(const wchar_t* sec, const wchar_t* key, unsigned def) {
+    const std::wstring s = Str(sec, key, L"\x1");
+    if (s == L"\x1") return def;  // not in the file
+    unsigned bit = 0;
+    std::string name;
+    for (wchar_t c : s) name += static_cast<char>(c < 128 ? c : '?');
+    if (padbuttons::Parse(name, bit)) return bit;
+    LOG("config: [%ls] %ls='%ls' is not a gamepad button name; using %s", sec, key, s.c_str(), padbuttons::Name(def));
+    return def;
+}
+
 int Key(const wchar_t* sec, const wchar_t* key, int def) {
     std::wstring s = Str(sec, key, L"");
     if (s.empty()) return def;
@@ -586,8 +618,12 @@ std::vector<FoodItem> ParseFoods(const std::vector<std::wstring>& lines) {
 
 // Food names changed after release, so an ini kept from then shows the new name too
 // ("Animal Meat" before 0.2.1; the game calls the item Raw Meat).
+// Old name -> new name. Keep in step with NewFoodName (the Mod Menu's "Restore defaults" uses this list).
+constexpr std::pair<const char*, const char*> kOldFoodNames[] = {{"Animal Meat", "Raw Meat"}};
+
 std::string NewFoodName(const std::string& name) {
-    if (_stricmp(name.c_str(), "Animal Meat") == 0) return "Raw Meat";
+    for (const auto& [old, now] : kOldFoodNames)
+        if (_stricmp(name.c_str(), old) == 0) return now;
     return name;
 }
 
@@ -609,8 +645,7 @@ std::vector<FoodItem> LoadFoods() {
 
 // [Spoilage]: Enabled, ShareLost, RotsInto, then "Food name=minutes[, rots]" lines (names from [Food]).
 void LoadSpoilage(Config& c) {
-    c.spoilage = Bool(L"Spoilage", L"Enabled", c.spoilage);
-    c.spoilShare = Float(L"Spoilage", L"ShareLost", c.spoilShare, 0.01f, 1);
+    c.spoils.clear();  // read again after a change in the Mod Menu: start from nothing
     c.spoilRotsInto = Utf8(Trim(Str(L"Spoilage", L"RotsInto", L"Rotten Meat")));
     auto idOf = [&](const std::string& name) -> unsigned long long {
         for (const FoodItem& f : c.foods)
@@ -646,6 +681,194 @@ void LoadSpoilage(Config& c) {
     if (!c.spoilRotsIntoId) LOG("config: [Spoilage] RotsInto='%s' is not in [Food]; rotting foods just vanish", c.spoilRotsInto.c_str());
 }
 
+
+// ---- The single-value settings (see config.h): each is read, written and shown in the menu from its entry here.
+// Ranges: a value outside lo..hi in the ini is logged and the default is used.
+const std::vector<Setting> kSettings = {
+    {.section = L"General", .key = L"PauseWhenUnfocused", .kind = Kind::Bool, .b = &Config::pauseWhenUnfocused},
+    {.section = L"General", .key = L"PauseInMenus", .kind = Kind::Bool, .b = &Config::pauseInMenus},
+    {.section = L"Saves", .key = L"RestoreOnDeath", .kind = Kind::Bool, .b = &Config::restoreOnDeath},
+    {.section = L"Keys", .key = L"ToggleHud", .kind = Kind::Key, .i = &Config::keyToggleHud},
+    {.section = L"Drain", .key = L"FoodHours", .kind = Kind::Float, .f = &Config::foodHours, .lo = 0.0001f, .hi = 1000},
+    {.section = L"Drain", .key = L"DrinkHours", .kind = Kind::Float, .f = &Config::drinkHours, .lo = 0.0001f, .hi = 1000},
+    {.section = L"Drain", .key = L"EnergyHours", .kind = Kind::Float, .f = &Config::energyHours, .lo = 0.0001f, .hi = 1000},
+    {.section = L"Effects", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::effects},
+    {.section = L"Effects", .key = L"LowAt", .kind = Kind::Float, .f = &Config::effLowAt, .lo = 0, .hi = 100},
+    {.section = L"Effects", .key = L"DamageWhenHungry", .kind = Kind::Float, .f = &Config::effDamageWhenHungry, .lo = 0.01f, .hi = 10},
+    {.section = L"Effects", .key = L"DamageWhenStarving", .kind = Kind::Float, .f = &Config::effDamageWhenStarving, .lo = 0.01f, .hi = 10},
+    {.section = L"Effects", .key = L"HealingWhenHungry", .kind = Kind::Float, .f = &Config::effHealingWhenHungry, .lo = 0, .hi = 10},
+    {.section = L"Effects", .key = L"NoHealingWhenStarving", .kind = Kind::Bool, .b = &Config::effNoHealingWhenStarving},
+    {.section = L"Effects", .key = L"StarvingHealthLoss", .kind = Kind::Float, .f = &Config::effStarvingHealthLoss, .lo = 0, .hi = 1000},
+    {.section = L"Effects", .key = L"StarvingHealthFloor", .kind = Kind::Float, .f = &Config::effStarvingHealthFloor, .lo = 0, .hi = 100},
+    {.section = L"Effects", .key = L"AdrenalineWhenThirsty", .kind = Kind::Float, .f = &Config::effAdrenalineWhenThirsty, .lo = 0, .hi = 10},
+    {.section = L"Effects", .key = L"AdrenalineWhenParched", .kind = Kind::Float, .f = &Config::effAdrenalineWhenParched, .lo = 0, .hi = 10},
+    {.section = L"Effects", .key = L"TiredAt", .kind = Kind::Float, .f = &Config::effTiredAt, .lo = 0, .hi = 100},
+    {.section = L"Effects", .key = L"SpeedWhenTired", .kind = Kind::Float, .f = &Config::effSpeedWhenTired, .lo = 0.1f, .hi = 2},
+    {.section = L"Effects", .key = L"SpeedWhenExhausted", .kind = Kind::Float, .f = &Config::effSpeedWhenExhausted, .lo = 0.1f, .hi = 2},
+    {.section = L"Meditation", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::meditation},
+    {.section = L"Meditation", .key = L"EnergyPerMeditation", .kind = Kind::Float, .f = &Config::medEnergyPerMeditation, .lo = -100, .hi = 100},
+    {.section = L"Meditation", .key = L"EnergyPerSecond", .kind = Kind::Float, .f = &Config::medEnergyPerSecond, .lo = -100, .hi = 100},
+    {.section = L"Meditation", .key = L"FoodPerSecond", .kind = Kind::Float, .f = &Config::medFoodPerSecond, .lo = -100, .hi = 100},
+    {.section = L"Meditation", .key = L"DrinkPerSecond", .kind = Kind::Float, .f = &Config::medDrinkPerSecond, .lo = -100, .hi = 100},
+    {.section = L"Meditation", .key = L"KeepFood", .kind = Kind::Float, .f = &Config::medKeepFood, .lo = 0, .hi = 100},
+    {.section = L"Meditation", .key = L"KeepDrink", .kind = Kind::Float, .f = &Config::medKeepDrink, .lo = 0, .hi = 100},
+    {.section = L"Meditation", .key = L"MaxSeconds", .kind = Kind::Float, .f = &Config::medMaxSeconds, .lo = 0, .hi = 3600},
+    {.section = L"Eating", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::eating},
+    {.section = L"Eating", .key = L"EatKey", .kind = Kind::Key, .i = &Config::keyEat},
+    {.section = L"Eating", .key = L"DrinkKey", .kind = Kind::Key, .i = &Config::keyDrink},
+    {.section = L"Gamepad", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::padEnabled},
+    {.section = L"Gamepad", .key = L"Hold", .kind = Kind::Pad, .i = &Config::padHold},
+    {.section = L"Gamepad", .key = L"Eat", .kind = Kind::Pad, .i = &Config::padEat},
+    {.section = L"Gamepad", .key = L"Drink", .kind = Kind::Pad, .i = &Config::padDrink},
+    {.section = L"Shop", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::shop},
+    {.section = L"Shop", .key = L"FoodPrice", .kind = Kind::Int, .i = &Config::shopFoodPrice, .lo = 1, .hi = 100000},
+    {.section = L"Shop", .key = L"DrinkPrice", .kind = Kind::Int, .i = &Config::shopDrinkPrice, .lo = 1, .hi = 100000},
+    {.section = L"Shop", .key = L"StockFood", .kind = Kind::Int, .i = &Config::shopStockFood, .lo = 0, .hi = 9999},
+    {.section = L"Shop", .key = L"StockDrink", .kind = Kind::Int, .i = &Config::shopStockDrink, .lo = 0, .hi = 9999},
+    {.section = L"Shop", .key = L"RestockMinutes", .kind = Kind::Float, .f = &Config::shopRestockMinutes, .lo = 0.1f, .hi = 100000},
+    {.section = L"Shop", .key = L"RestockTravelKm", .kind = Kind::Float, .f = &Config::shopRestockTravelKm, .lo = 0, .hi = 100000},
+    {.section = L"Shop", .key = L"RestockMeditation", .kind = Kind::Bool, .b = &Config::shopRestockMeditation},
+    {.section = L"Shop", .key = L"Popup", .kind = Kind::Bool, .b = &Config::shopPopup},
+    {.section = L"ShopHUD", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::shopHud},
+    {.section = L"ShopHUD", .key = L"Clickable", .kind = Kind::Bool, .b = &Config::shopHudClickable},
+    {.section = L"Travel", .key = L"AllowFastTravel", .kind = Kind::Bool, .b = &Config::allowFastTravel},
+    {.section = L"Travel", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::travel},
+    {.section = L"Travel", .key = L"RangeKmAtLevel1", .kind = Kind::Float, .f = &Config::travelRangeKmAtLevel1, .lo = 0.1f, .hi = 1000},
+    {.section = L"Travel", .key = L"RangeKmAtMaxLevel", .kind = Kind::Float, .f = &Config::travelRangeKmAtMaxLevel, .lo = 0.1f, .hi = 1000},
+    {.section = L"Travel", .key = L"MaxLevel", .kind = Kind::Int, .i = &Config::travelMaxLevel, .lo = 2, .hi = 1000},
+    {.section = L"Travel", .key = L"FoodPerRange", .kind = Kind::Float, .f = &Config::travelFoodPerRange, .lo = 0, .hi = 1000},
+    {.section = L"Travel", .key = L"DrinkPerRange", .kind = Kind::Float, .f = &Config::travelDrinkPerRange, .lo = 0, .hi = 1000},
+    {.section = L"Travel", .key = L"EnergyPerRange", .kind = Kind::Float, .f = &Config::travelEnergyPerRange, .lo = 0, .hi = 1000},
+    {.section = L"Travel", .key = L"MinMetres", .kind = Kind::Float, .f = &Config::travelMinMetres, .lo = 0, .hi = 100000},
+    {.section = L"Torches", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::torchItems},
+    {.section = L"Torches", .key = L"Popup", .kind = Kind::Bool, .b = &Config::torchPopup},
+    {.section = L"Hunting", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::hunting},
+    {.section = L"Hunting", .key = L"LeatherPerMeat", .kind = Kind::Float, .f = &Config::huntLeatherPerMeat, .lo = 0.1f, .hi = 1000},
+    {.section = L"Hunting", .key = L"MaxMeat", .kind = Kind::Int, .i = &Config::huntMaxMeat, .lo = 1, .hi = 99},
+    {.section = L"Hunting", .key = L"SkipWithDrachmae", .kind = Kind::Bool, .b = &Config::huntSkipWithMoney},
+    {.section = L"Hunting", .key = L"Popup", .kind = Kind::Bool, .b = &Config::huntPopup},
+    {.section = L"Spoilage", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::spoilage},
+    {.section = L"Spoilage", .key = L"ShareLost", .kind = Kind::Float, .f = &Config::spoilShare, .lo = 0.01f, .hi = 1},
+    {.section = L"Pack", .key = L"WaterSkin", .kind = Kind::Bool, .b = &Config::packWaterSkin},
+    {.section = L"Pack", .key = L"WaterSkinSips", .kind = Kind::Int, .i = &Config::packWaterSkinSips, .lo = 1, .hi = 99},
+    {.section = L"Pack", .key = L"SipDrink", .kind = Kind::Float, .f = &Config::packSipDrink, .lo = 0, .hi = 100},
+    {.section = L"Pack", .key = L"RefillPrice", .kind = Kind::Int, .i = &Config::packRefillPrice, .lo = 1, .hi = 100000},
+    {.section = L"Pack", .key = L"SwimRefill", .kind = Kind::Bool, .b = &Config::packSwimRefill},
+    {.section = L"Pack", .key = L"WadingRefill", .kind = Kind::Bool, .b = &Config::packWadingRefill},
+    {.section = L"Pack", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::pack},
+    {.section = L"Pack", .key = L"Slots", .kind = Kind::Int, .i = &Config::packSlots, .lo = 1, .hi = 999},
+    {.section = L"Pack", .key = L"EatFromPackFirst", .kind = Kind::Bool, .b = &Config::packEatFirst},
+    {.section = L"Pack", .key = L"ShopBuysIntoPack", .kind = Kind::Bool, .b = &Config::packShopBuysIntoPack},
+    {.section = L"Pack", .key = L"OpenKey", .kind = Kind::Key, .i = &Config::keyPackOpen},
+    {.section = L"HUD", .key = L"Visible", .kind = Kind::Bool, .b = &Config::hudVisible},
+    {.section = L"HUD", .key = L"StatusLines", .kind = Kind::Bool, .b = &Config::hudStatus},
+    {.section = L"HUD", .key = L"HideInMenus", .kind = Kind::Bool, .b = &Config::hudHideInMenus},
+    {.section = L"HUD", .key = L"HideInShops", .kind = Kind::Bool, .b = &Config::hudHideInShops},
+    {.section = L"HUD", .key = L"HideWhileLoading", .kind = Kind::Bool, .b = &Config::hudHideWhileLoading},
+    {.section = L"HUD", .key = L"X", .kind = Kind::Float, .f = &Config::hudX, .lo = 0, .hi = 1},
+    {.section = L"HUD", .key = L"Y", .kind = Kind::Float, .f = &Config::hudY, .lo = 0, .hi = 1},
+    {.section = L"HUD", .key = L"BarWidth", .kind = Kind::Float, .f = &Config::hudBarWidth, .lo = 0.01f, .hi = 1},
+    {.section = L"HUD", .key = L"BarHeight", .kind = Kind::Float, .f = &Config::hudBarHeight, .lo = 0.001f, .hi = 0.2f},
+    {.section = L"HUD", .key = L"Spacing", .kind = Kind::Float, .f = &Config::hudSpacing, .lo = 0.001f, .hi = 0.3f},
+    {.section = L"HUD", .key = L"IconSize", .kind = Kind::Float, .f = &Config::hudIconSize, .lo = 0.002f, .hi = 0.2f},
+    {.section = L"HUD", .key = L"FontSize", .kind = Kind::Float, .f = &Config::hudFontSize, .lo = 0.005f, .hi = 0.1f},
+    {.section = L"HUD", .key = L"BackgroundAlpha", .kind = Kind::Float, .f = &Config::hudBackgroundAlpha, .lo = 0, .hi = 1},
+    {.section = L"HUD", .key = L"LowThreshold", .kind = Kind::Float, .f = &Config::hudLowThreshold, .lo = 0, .hi = 100},
+    {.section = L"HUD", .key = L"ToastSeconds", .kind = Kind::Float, .f = &Config::hudToastSeconds, .lo = 0, .hi = 60},
+    {.section = L"HUD", .key = L"FoodColor", .kind = Kind::Color, .u = &Config::hudFoodColor},
+    {.section = L"HUD", .key = L"DrinkColor", .kind = Kind::Color, .u = &Config::hudDrinkColor},
+    {.section = L"HUD", .key = L"EnergyColor", .kind = Kind::Color, .u = &Config::hudEnergyColor},
+    {.section = L"HUD", .key = L"TextColor", .kind = Kind::Color, .u = &Config::hudTextColor},
+    {.section = L"General", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::enabled},
+    {.section = L"Saves", .key = L"PerSave", .kind = Kind::Bool, .b = &Config::perSave},
+    {.section = L"Saves", .key = L"MinSaveBytes", .kind = Kind::UInt, .u = &Config::minSaveBytes, .lo = 1024, .hi = 1e8f},
+    {.section = L"Saves", .key = L"LoadQuietMs", .kind = Kind::UInt, .u = &Config::loadQuietMs, .lo = 100, .hi = 30000},
+    {.section = L"HUD", .key = L"LabelWidth", .kind = Kind::Float, .f = &Config::hudLabelWidth, .lo = 0, .hi = 0.5f},
+    {.section = L"HUD", .key = L"LowPulseMin", .kind = Kind::Float, .f = &Config::hudLowPulseMin, .lo = 0, .hi = 1},
+    {.section = L"HUD", .key = L"LowPulseSpeed", .kind = Kind::Float, .f = &Config::hudLowPulseSpeed, .lo = 0, .hi = 50},
+    {.section = L"HUD", .key = L"BarBackgroundColor", .kind = Kind::Color, .u = &Config::hudBarBackgroundColor},
+    {.section = L"HUD", .key = L"EmptyFlashColor", .kind = Kind::Color, .u = &Config::hudEmptyFlashColor},
+    {.section = L"HUD", .key = L"EmptyFlashSpeed", .kind = Kind::Float, .f = &Config::hudEmptyFlashSpeed, .lo = 0, .hi = 50},
+    {.section = L"HUD", .key = L"LoadingMinSeconds", .kind = Kind::Float, .f = &Config::hudLoadingMinSeconds, .lo = 0, .hi = 600},
+    {.section = L"HUD", .key = L"LoadingEndDelay", .kind = Kind::Float, .f = &Config::hudLoadingEndDelay, .lo = 0, .hi = 30},
+    {.section = L"Keys", .key = L"DebugEat", .kind = Kind::Key, .i = &Config::keyDebugEat},
+    {.section = L"Keys", .key = L"DebugDrink", .kind = Kind::Key, .i = &Config::keyDebugDrink},
+    {.section = L"Keys", .key = L"DebugRefill", .kind = Kind::Key, .i = &Config::keyDebugRefill},
+    {.section = L"Meditation", .key = L"MinSeconds", .kind = Kind::Float, .f = &Config::medMinSeconds, .lo = 0, .hi = 600},
+    {.section = L"Meditation", .key = L"BonusSeconds", .kind = Kind::Float, .f = &Config::medBonusSeconds, .lo = 0, .hi = 120},
+    {.section = L"Travel", .key = L"DrainDelaySeconds", .kind = Kind::Float, .f = &Config::travelDrainDelaySeconds, .lo = 0, .hi = 60},
+    {.section = L"Travel", .key = L"DrainSeconds", .kind = Kind::Float, .f = &Config::travelDrainSeconds, .lo = 0, .hi = 60},
+    {.section = L"ShopHUD", .key = L"HideOnPages", .kind = Kind::Bool, .b = &Config::shopHudHideOnPages},
+    {.section = L"ShopHUD", .key = L"PixelCheck", .kind = Kind::Bool, .b = &Config::shopHudPixelCheck},
+    {.section = L"ShopHUD", .key = L"Check1X", .kind = Kind::Float, .f = &Config::shopHudCheck1X, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"Check1Y", .kind = Kind::Float, .f = &Config::shopHudCheck1Y, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"Check2X", .kind = Kind::Float, .f = &Config::shopHudCheck2X, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"Check2Y", .kind = Kind::Float, .f = &Config::shopHudCheck2Y, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"GameX", .kind = Kind::Float, .f = &Config::shopHudGameX, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"GameColumnStep", .kind = Kind::Float, .f = &Config::shopHudGameColumnStep, .lo = 0.01f, .hi = 1},
+    {.section = L"ShopHUD", .key = L"GameColumns", .kind = Kind::Int, .i = &Config::shopHudGameColumns, .lo = 0, .hi = 10},
+    {.section = L"ShopHUD", .key = L"GameRows", .kind = Kind::Int, .i = &Config::shopHudGameRows, .lo = 0, .hi = 10},
+    {.section = L"ShopHUD", .key = L"X", .kind = Kind::Float, .f = &Config::shopHudX, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"Y", .kind = Kind::Float, .f = &Config::shopHudY, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"Width", .kind = Kind::Float, .f = &Config::shopHudWidth, .lo = 0.02f, .hi = 1},
+    {.section = L"ShopHUD", .key = L"TileHeight", .kind = Kind::Float, .f = &Config::shopHudTileHeight, .lo = 0.02f, .hi = 1},
+    {.section = L"ShopHUD", .key = L"Gap", .kind = Kind::Float, .f = &Config::shopHudGap, .lo = 0, .hi = 0.5f},
+    {.section = L"ShopHUD", .key = L"IconSize", .kind = Kind::Float, .f = &Config::shopHudIconSize, .lo = 0.005f, .hi = 0.5f},
+    {.section = L"ShopHUD", .key = L"FontSize", .kind = Kind::Float, .f = &Config::shopHudFontSize, .lo = 0.005f, .hi = 0.1f},
+    {.section = L"ShopHUD", .key = L"InfoFontSize", .kind = Kind::Float, .f = &Config::shopHudInfoFontSize, .lo = 0.005f, .hi = 0.1f},
+    {.section = L"ShopHUD", .key = L"BackgroundAlpha", .kind = Kind::Float, .f = &Config::shopHudAlpha, .lo = 0, .hi = 1},
+    {.section = L"ShopHUD", .key = L"OuterColor", .kind = Kind::Color, .u = &Config::shopHudOuterColor},
+    {.section = L"ShopHUD", .key = L"PanelColor", .kind = Kind::Color, .u = &Config::shopHudPanelColor},
+    {.section = L"ShopHUD", .key = L"BorderColor", .kind = Kind::Color, .u = &Config::shopHudBorderColor},
+    {.section = L"ShopHUD", .key = L"HoverColor", .kind = Kind::Color, .u = &Config::shopHudHoverColor},
+    {.section = L"ShopHUD", .key = L"IconColor", .kind = Kind::Color, .u = &Config::shopHudIconColor},
+    {.section = L"ShopHUD", .key = L"TitleColor", .kind = Kind::Color, .u = &Config::shopHudTitleColor},
+    {.section = L"ShopHUD", .key = L"InfoColor", .kind = Kind::Color, .u = &Config::shopHudInfoColor},
+    {.section = L"ShopHUD", .key = L"SoldOutColor", .kind = Kind::Color, .u = &Config::shopHudSoldOutColor},
+    {.section = L"Hunting", .key = L"MaxLeather", .kind = Kind::Int, .i = &Config::huntMaxLeather, .lo = 1, .hi = 100000},
+    {.section = L"Hunting", .key = L"CheckSeconds", .kind = Kind::Float, .f = &Config::huntCheckSeconds, .lo = 0.2f, .hi = 60},
+    {.section = L"Pack", .key = L"UpKey", .kind = Kind::Key, .i = &Config::keyPackUp},
+    {.section = L"Pack", .key = L"DownKey", .kind = Kind::Key, .i = &Config::keyPackDown},
+    {.section = L"Pack", .key = L"UseKey", .kind = Kind::Key, .i = &Config::keyPackUse},
+    {.section = L"Pack", .key = L"TakeOutKey", .kind = Kind::Key, .i = &Config::keyPackTakeOut},
+    {.section = L"Pack", .key = L"DropKey", .kind = Kind::Key, .i = &Config::keyPackDrop},
+    {.section = L"Pack", .key = L"StoreKey", .kind = Kind::Key, .i = &Config::keyPackStore},
+    {.section = L"PackHUD", .key = L"X", .kind = Kind::Float, .f = &Config::packX, .lo = 0, .hi = 1},
+    {.section = L"PackHUD", .key = L"Y", .kind = Kind::Float, .f = &Config::packY, .lo = 0, .hi = 1},
+    {.section = L"PackHUD", .key = L"Width", .kind = Kind::Float, .f = &Config::packWidth, .lo = 0.05f, .hi = 1},
+    {.section = L"PackHUD", .key = L"RowHeight", .kind = Kind::Float, .f = &Config::packRowHeight, .lo = 0.005f, .hi = 0.2f},
+    {.section = L"PackHUD", .key = L"FontSize", .kind = Kind::Float, .f = &Config::packFontSize, .lo = 0.005f, .hi = 0.1f},
+    {.section = L"PackHUD", .key = L"MaxRows", .kind = Kind::Int, .i = &Config::packMaxRows, .lo = 1, .hi = 40},
+    {.section = L"PackHUD", .key = L"BackgroundAlpha", .kind = Kind::Float, .f = &Config::packBackgroundAlpha, .lo = 0, .hi = 1},
+    {.section = L"PackHUD", .key = L"SelectColor", .kind = Kind::Color, .u = &Config::packSelectColor},
+    {.section = L"PackHUD", .key = L"HintColor", .kind = Kind::Color, .u = &Config::packHintColor},
+    {.section = L"Debug", .key = L"DebugKeys", .kind = Kind::Bool, .b = &Config::debugKeys},
+    {.section = L"Debug", .key = L"DebugAmount", .kind = Kind::Float, .f = &Config::debugAmount, .lo = 0, .hi = 100},
+    {.section = L"Debug", .key = L"SaveToasts", .kind = Kind::Bool, .b = &Config::saveToasts},
+    {.section = L"Debug", .key = L"PlayerLog", .kind = Kind::Bool, .b = &Config::playerLog},
+    {.section = L"Debug", .key = L"PlayerLogSeconds", .kind = Kind::Float, .f = &Config::playerLogSeconds, .lo = 0, .hi = 3600},
+    {.section = L"Debug", .key = L"SettleAfterLoadingSeconds", .kind = Kind::Float, .f = &Config::settleAfterLoadingSeconds, .lo = 0, .hi = 60},
+};
+
+void Read(const Setting& s, Config& c) {
+    switch (s.kind) {
+        case Kind::Bool: c.*s.b = Bool(s.section, s.key, c.*s.b); break;
+        case Kind::Float: c.*s.f = Float(s.section, s.key, c.*s.f, s.lo, s.hi); break;
+        case Kind::Int: c.*s.i = static_cast<int>(Float(s.section, s.key, static_cast<float>(c.*s.i), s.lo, s.hi)); break;
+        case Kind::UInt: c.*s.u = static_cast<unsigned>(Float(s.section, s.key, static_cast<float>(c.*s.u), s.lo, s.hi)); break;
+        case Kind::Color: c.*s.u = Color(s.section, s.key, c.*s.u); break;
+        case Kind::Key: c.*s.i = Key(s.section, s.key, c.*s.i); break;
+        case Kind::Pad: c.*s.i = static_cast<int>(PadButton(s.section, s.key, static_cast<unsigned>(c.*s.i))); break;
+    }
+}
+
+std::wstring Wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
 }  // namespace
 
 Config Load(const std::wstring& path) {
@@ -663,52 +886,12 @@ Config Load(const std::wstring& path) {
         AddMissingSettings();
     }
     Config c;
-    c.enabled = Bool(L"General", L"Enabled", c.enabled);
-    c.pauseWhenUnfocused = Bool(L"General", L"PauseWhenUnfocused", c.pauseWhenUnfocused);
-    c.pauseInMenus = Bool(L"General", L"PauseInMenus", c.pauseInMenus);
-    c.perSave = Bool(L"Saves", L"PerSave", c.perSave);
-    c.minSaveBytes = static_cast<unsigned>(Float(L"Saves", L"MinSaveBytes", static_cast<float>(c.minSaveBytes), 1024, 1e8f));
-    c.loadQuietMs = static_cast<unsigned>(Float(L"Saves", L"LoadQuietMs", static_cast<float>(c.loadQuietMs), 100, 30000));
-    c.restoreOnDeath = Bool(L"Saves", L"RestoreOnDeath", c.restoreOnDeath);
+    for (const Setting& s : kSettings) Read(s, c);
 
-    c.foodHours = Float(L"Drain", L"FoodHours", c.foodHours, 0.0001f, 1000);
-    c.drinkHours = Float(L"Drain", L"DrinkHours", c.drinkHours, 0.0001f, 1000);
-    c.energyHours = Float(L"Drain", L"EnergyHours", c.energyHours, 0.0001f, 1000);
-
-    c.startFood = Float(L"Start", L"Food", c.startFood, 0, 100);
-    c.startDrink = Float(L"Start", L"Drink", c.startDrink, 0, 100);
-    c.startEnergy = Float(L"Start", L"Energy", c.startEnergy, 0, 100);
-
-    c.hudVisible = Bool(L"HUD", L"Visible", c.hudVisible);
-    c.hudX = Float(L"HUD", L"X", c.hudX, 0, 1);
-    c.hudY = Float(L"HUD", L"Y", c.hudY, 0, 1);
-    c.hudBarWidth = Float(L"HUD", L"BarWidth", c.hudBarWidth, 0.01f, 1);
-    c.hudBarHeight = Float(L"HUD", L"BarHeight", c.hudBarHeight, 0.001f, 0.2f);
-    c.hudSpacing = Float(L"HUD", L"Spacing", c.hudSpacing, 0.001f, 0.3f);
-    c.hudLabelWidth = Float(L"HUD", L"LabelWidth", c.hudLabelWidth, 0, 0.5f);
-    c.hudFontSize = Float(L"HUD", L"FontSize", c.hudFontSize, 0.005f, 0.1f);
-    c.hudBackgroundAlpha = Float(L"HUD", L"BackgroundAlpha", c.hudBackgroundAlpha, 0, 1);
-    c.hudLowThreshold = Float(L"HUD", L"LowThreshold", c.hudLowThreshold, 0, 100);
-    c.hudLowPulseMin = Float(L"HUD", L"LowPulseMin", c.hudLowPulseMin, 0, 1);
-    c.hudLowPulseSpeed = Float(L"HUD", L"LowPulseSpeed", c.hudLowPulseSpeed, 0, 50);
-    c.hudFoodColor = Color(L"HUD", L"FoodColor", c.hudFoodColor);
-    c.hudBarBackgroundColor = Color(L"HUD", L"BarBackgroundColor", c.hudBarBackgroundColor);
-    c.hudEmptyFlashColor = Color(L"HUD", L"EmptyFlashColor", c.hudEmptyFlashColor);
-    c.hudEmptyFlashSpeed = Float(L"HUD", L"EmptyFlashSpeed", c.hudEmptyFlashSpeed, 0, 50);
-    c.hudIconSize = Float(L"HUD", L"IconSize", c.hudIconSize, 0.002f, 0.2f);
     {
         const std::wstring labels = Str(L"HUD", L"Labels", L"icons");
         c.hudLabels = _wcsicmp(labels.c_str(), L"none") == 0 ? 0 : _wcsicmp(labels.c_str(), L"words") == 0 ? 1 : 2;
     }
-    c.hudDrinkColor = Color(L"HUD", L"DrinkColor", c.hudDrinkColor);
-    c.hudEnergyColor = Color(L"HUD", L"EnergyColor", c.hudEnergyColor);
-    c.hudTextColor = Color(L"HUD", L"TextColor", c.hudTextColor);
-    c.hudToastSeconds = Float(L"HUD", L"ToastSeconds", c.hudToastSeconds, 0, 60);
-    c.hudStatus = Bool(L"HUD", L"StatusLines", c.hudStatus);
-    c.hudHideInMenus = Bool(L"HUD", L"HideInMenus", c.hudHideInMenus);
-    c.hudHideInShops = Bool(L"HUD", L"HideInShops", c.hudHideInShops);
-    c.hudHideWhileLoading = Bool(L"HUD", L"HideWhileLoading", c.hudHideWhileLoading);
-    c.hudLoadingMinSeconds = Float(L"HUD", L"LoadingMinSeconds", c.hudLoadingMinSeconds, 0, 600);
     {
         std::wstring font = Str(L"HUD", L"Font", c.hudFont.c_str());
         if (!font.empty() && font.find(L'\\') == std::wstring::npos && font.find(L'/') == std::wstring::npos) {
@@ -719,96 +902,10 @@ Config Load(const std::wstring& path) {
         c.hudFont = font;
     }
 
-    c.keyToggleHud = Key(L"Keys", L"ToggleHud", c.keyToggleHud);
-    c.keyDebugEat = Key(L"Keys", L"DebugEat", c.keyDebugEat);
-    c.keyDebugDrink = Key(L"Keys", L"DebugDrink", c.keyDebugDrink);
-    c.keyDebugRefill = Key(L"Keys", L"DebugRefill", c.keyDebugRefill);
-
-    c.eating = Bool(L"Eating", L"Enabled", c.eating);
-    c.keyEat = Key(L"Eating", L"EatKey", c.keyEat);
-    c.keyDrink = Key(L"Eating", L"DrinkKey", c.keyDrink);
-    c.meditation = Bool(L"Meditation", L"Enabled", c.meditation);
-    c.medEnergyPerMeditation = Float(L"Meditation", L"EnergyPerMeditation", c.medEnergyPerMeditation, -100, 100);
-    c.medEnergyPerSecond = Float(L"Meditation", L"EnergyPerSecond", c.medEnergyPerSecond, -100, 100);
-    c.medFoodPerSecond = Float(L"Meditation", L"FoodPerSecond", c.medFoodPerSecond, -100, 100);
-    c.medDrinkPerSecond = Float(L"Meditation", L"DrinkPerSecond", c.medDrinkPerSecond, -100, 100);
-    c.medMinSeconds = Float(L"Meditation", L"MinSeconds", c.medMinSeconds, 0, 600);
-    c.medMaxSeconds = Float(L"Meditation", L"MaxSeconds", c.medMaxSeconds, 0, 3600);
-    c.medKeepFood = Float(L"Meditation", L"KeepFood", c.medKeepFood, 0, 100);
-    c.medKeepDrink = Float(L"Meditation", L"KeepDrink", c.medKeepDrink, 0, 100);
-    c.medBonusSeconds = Float(L"Meditation", L"BonusSeconds", c.medBonusSeconds, 0, 120);
-    c.effects = Bool(L"Effects", L"Enabled", c.effects);
-    c.effLowAt = Float(L"Effects", L"LowAt", c.effLowAt, 0, 100);
-    c.effDamageWhenHungry = Float(L"Effects", L"DamageWhenHungry", c.effDamageWhenHungry, 0.01f, 10);
-    c.effDamageWhenStarving = Float(L"Effects", L"DamageWhenStarving", c.effDamageWhenStarving, 0.01f, 10);
-    c.effAdrenalineWhenThirsty = Float(L"Effects", L"AdrenalineWhenThirsty", c.effAdrenalineWhenThirsty, 0, 10);
-    c.effAdrenalineWhenParched = Float(L"Effects", L"AdrenalineWhenParched", c.effAdrenalineWhenParched, 0, 10);
-    c.effHealingWhenHungry = Float(L"Effects", L"HealingWhenHungry", c.effHealingWhenHungry, 0, 10);
-    c.effTiredAt = Float(L"Effects", L"TiredAt", c.effTiredAt, 0, 100);
-    c.effSpeedWhenTired = Float(L"Effects", L"SpeedWhenTired", c.effSpeedWhenTired, 0.1f, 2);
-    c.effSpeedWhenExhausted = Float(L"Effects", L"SpeedWhenExhausted", c.effSpeedWhenExhausted, 0.1f, 2);
     c.effTiredBlockKeys = KeyList(L"Effects", L"TiredBlockKeys", c.effTiredBlockKeys);
     c.effExhaustedBlockKeys = KeyList(L"Effects", L"ExhaustedBlockKeys", c.effExhaustedBlockKeys);
-    c.effStarvingHealthLoss = Float(L"Effects", L"StarvingHealthLoss", c.effStarvingHealthLoss, 0, 1000);
-    c.effStarvingHealthFloor = Float(L"Effects", L"StarvingHealthFloor", c.effStarvingHealthFloor, 0, 100);
-    c.effNoHealingWhenStarving = Bool(L"Effects", L"NoHealingWhenStarving", c.effNoHealingWhenStarving);
-    c.travel = Bool(L"Travel", L"Enabled", c.travel);
-    c.travelRangeKmAtLevel1 = Float(L"Travel", L"RangeKmAtLevel1", c.travelRangeKmAtLevel1, 0.1f, 1000);
-    c.travelRangeKmAtMaxLevel = Float(L"Travel", L"RangeKmAtMaxLevel", c.travelRangeKmAtMaxLevel, 0.1f, 1000);
-    c.travelMaxLevel = static_cast<int>(Float(L"Travel", L"MaxLevel", static_cast<float>(c.travelMaxLevel), 2, 1000));
-    c.travelFoodPerRange = Float(L"Travel", L"FoodPerRange", c.travelFoodPerRange, 0, 1000);
-    c.travelDrinkPerRange = Float(L"Travel", L"DrinkPerRange", c.travelDrinkPerRange, 0, 1000);
-    c.travelEnergyPerRange = Float(L"Travel", L"EnergyPerRange", c.travelEnergyPerRange, 0, 1000);
-    c.travelDrainDelaySeconds = Float(L"Travel", L"DrainDelaySeconds", c.travelDrainDelaySeconds, 0, 60);
-    c.travelDrainSeconds = Float(L"Travel", L"DrainSeconds", c.travelDrainSeconds, 0, 60);
-    c.travelMinMetres = Float(L"Travel", L"MinMetres", c.travelMinMetres, 0, 100000);
-    c.shop = Bool(L"Shop", L"Enabled", c.shop);
     c.shopFoodItem = Utf8(Trim(Str(L"Shop", L"FoodItem", L"Bread")));
-    c.shopFoodPrice = static_cast<int>(Float(L"Shop", L"FoodPrice", static_cast<float>(c.shopFoodPrice), 1, 100000));
     c.shopDrinkItem = Utf8(Trim(Str(L"Shop", L"DrinkItem", L"")));
-    c.shopDrinkPrice = static_cast<int>(Float(L"Shop", L"DrinkPrice", static_cast<float>(c.shopDrinkPrice), 1, 100000));
-    c.shopPopup = Bool(L"Shop", L"Popup", c.shopPopup);
-    c.shopStockFood = static_cast<int>(Float(L"Shop", L"StockFood", static_cast<float>(c.shopStockFood), 0, 9999));
-    c.shopStockDrink = static_cast<int>(Float(L"Shop", L"StockDrink", static_cast<float>(c.shopStockDrink), 0, 9999));
-    c.shopRestockMinutes = Float(L"Shop", L"RestockMinutes", c.shopRestockMinutes, 0.1f, 100000);
-    c.shopRestockTravelKm = Float(L"Shop", L"RestockTravelKm", c.shopRestockTravelKm, 0, 100000);
-    c.shopRestockMeditation = Bool(L"Shop", L"RestockMeditation", c.shopRestockMeditation);
-    c.hunting = Bool(L"Hunting", L"Enabled", c.hunting);
-    c.shopHud = Bool(L"ShopHUD", L"Enabled", c.shopHud);
-    c.shopHudClickable = Bool(L"ShopHUD", L"Clickable", c.shopHudClickable);
-    c.shopHudHideOnPages = Bool(L"ShopHUD", L"HideOnPages", c.shopHudHideOnPages);
-    c.shopHudPixelCheck = Bool(L"ShopHUD", L"PixelCheck", c.shopHudPixelCheck);
-    c.shopHudCheck1X = Float(L"ShopHUD", L"Check1X", c.shopHudCheck1X, 0, 1);
-    c.shopHudCheck1Y = Float(L"ShopHUD", L"Check1Y", c.shopHudCheck1Y, 0, 1);
-    c.shopHudCheck2X = Float(L"ShopHUD", L"Check2X", c.shopHudCheck2X, 0, 1);
-    c.shopHudCheck2Y = Float(L"ShopHUD", L"Check2Y", c.shopHudCheck2Y, 0, 1);
-    c.shopHudGameX = Float(L"ShopHUD", L"GameX", c.shopHudGameX, 0, 1);
-    c.shopHudGameColumnStep = Float(L"ShopHUD", L"GameColumnStep", c.shopHudGameColumnStep, 0.01f, 1);
-    c.shopHudGameColumns = static_cast<int>(Float(L"ShopHUD", L"GameColumns", static_cast<float>(c.shopHudGameColumns), 0, 10));
-    c.shopHudGameRows = static_cast<int>(Float(L"ShopHUD", L"GameRows", static_cast<float>(c.shopHudGameRows), 0, 10));
-    c.shopHudX = Float(L"ShopHUD", L"X", c.shopHudX, 0, 1);
-    c.shopHudY = Float(L"ShopHUD", L"Y", c.shopHudY, 0, 1);
-    c.shopHudWidth = Float(L"ShopHUD", L"Width", c.shopHudWidth, 0.02f, 1);
-    c.shopHudTileHeight = Float(L"ShopHUD", L"TileHeight", c.shopHudTileHeight, 0.02f, 1);
-    c.shopHudGap = Float(L"ShopHUD", L"Gap", c.shopHudGap, 0, 0.5f);
-    c.shopHudIconSize = Float(L"ShopHUD", L"IconSize", c.shopHudIconSize, 0.005f, 0.5f);
-    c.shopHudFontSize = Float(L"ShopHUD", L"FontSize", c.shopHudFontSize, 0.005f, 0.1f);
-    c.shopHudInfoFontSize = Float(L"ShopHUD", L"InfoFontSize", c.shopHudInfoFontSize, 0.005f, 0.1f);
-    c.shopHudAlpha = Float(L"ShopHUD", L"BackgroundAlpha", c.shopHudAlpha, 0, 1);
-    c.shopHudOuterColor = Color(L"ShopHUD", L"OuterColor", c.shopHudOuterColor);
-    c.shopHudPanelColor = Color(L"ShopHUD", L"PanelColor", c.shopHudPanelColor);
-    c.shopHudBorderColor = Color(L"ShopHUD", L"BorderColor", c.shopHudBorderColor);
-    c.shopHudHoverColor = Color(L"ShopHUD", L"HoverColor", c.shopHudHoverColor);
-    c.shopHudIconColor = Color(L"ShopHUD", L"IconColor", c.shopHudIconColor);
-    c.shopHudTitleColor = Color(L"ShopHUD", L"TitleColor", c.shopHudTitleColor);
-    c.shopHudInfoColor = Color(L"ShopHUD", L"InfoColor", c.shopHudInfoColor);
-    c.shopHudSoldOutColor = Color(L"ShopHUD", L"SoldOutColor", c.shopHudSoldOutColor);
-    c.huntLeatherPerMeat = Float(L"Hunting", L"LeatherPerMeat", c.huntLeatherPerMeat, 0.1f, 1000);
-    c.huntMaxMeat = static_cast<int>(Float(L"Hunting", L"MaxMeat", static_cast<float>(c.huntMaxMeat), 1, 99));
-    c.huntMaxLeather = static_cast<int>(Float(L"Hunting", L"MaxLeather", static_cast<float>(c.huntMaxLeather), 1, 100000));
-    c.huntCheckSeconds = Float(L"Hunting", L"CheckSeconds", c.huntCheckSeconds, 0.2f, 60);
-    c.huntPopup = Bool(L"Hunting", L"Popup", c.huntPopup);
-    c.huntSkipWithMoney = Bool(L"Hunting", L"SkipWithDrachmae", c.huntSkipWithMoney);
     c.huntLeatherId = HexId(L"Hunting", L"LeatherId", c.huntLeatherId);
     c.huntMeatId = HexId(L"Hunting", L"MeatId", c.huntMeatId);
     {
@@ -818,35 +915,9 @@ Config Load(const std::wstring& path) {
         if (v && end && *end == 0) c.shopCurrencyId = v;
         else if (!id.empty()) LOG("config: [Shop] CurrencyId='%ls' is not a hex item ID; using Drachmae", id.c_str());
     }
-    c.pack = Bool(L"Pack", L"Enabled", c.pack);
-    c.keyPackOpen = Key(L"Pack", L"OpenKey", c.keyPackOpen);
-    c.keyPackUp = Key(L"Pack", L"UpKey", c.keyPackUp);
-    c.keyPackDown = Key(L"Pack", L"DownKey", c.keyPackDown);
-    c.keyPackUse = Key(L"Pack", L"UseKey", c.keyPackUse);
-    c.keyPackTakeOut = Key(L"Pack", L"TakeOutKey", c.keyPackTakeOut);
-    c.keyPackDrop = Key(L"Pack", L"DropKey", c.keyPackDrop);
-    c.keyPackStore = Key(L"Pack", L"StoreKey", c.keyPackStore);
-    c.packSlots = static_cast<int>(Float(L"Pack", L"Slots", static_cast<float>(c.packSlots), 1, 999));
-    c.packEatFirst = Bool(L"Pack", L"EatFromPackFirst", c.packEatFirst);
-    c.packShopBuysIntoPack = Bool(L"Pack", L"ShopBuysIntoPack", c.packShopBuysIntoPack);
-    c.packWaterSkin = Bool(L"Pack", L"WaterSkin", c.packWaterSkin);
     c.packWaterSkinName = Utf8(Trim(Str(L"Pack", L"WaterSkinName", L"Waterskin")));
     // "Water skin" was the default before 0.2.1: an ini kept from then gets the new spelling too.
     if (c.packWaterSkinName.empty() || c.packWaterSkinName == "Water skin") c.packWaterSkinName = "Waterskin";
-    c.packWaterSkinSips = static_cast<int>(Float(L"Pack", L"WaterSkinSips", static_cast<float>(c.packWaterSkinSips), 1, 99));
-    c.packSipDrink = Float(L"Pack", L"SipDrink", c.packSipDrink, 0, 100);
-    c.packRefillPrice = static_cast<int>(Float(L"Pack", L"RefillPrice", static_cast<float>(c.packRefillPrice), 1, 100000));
-    c.packSwimRefill = Bool(L"Pack", L"SwimRefill", c.packSwimRefill);
-    c.packWadingRefill = Bool(L"Pack", L"WadingRefill", c.packWadingRefill);
-    c.packX = Float(L"PackHUD", L"X", c.packX, 0, 1);
-    c.packY = Float(L"PackHUD", L"Y", c.packY, 0, 1);
-    c.packWidth = Float(L"PackHUD", L"Width", c.packWidth, 0.05f, 1);
-    c.packRowHeight = Float(L"PackHUD", L"RowHeight", c.packRowHeight, 0.005f, 0.2f);
-    c.packFontSize = Float(L"PackHUD", L"FontSize", c.packFontSize, 0.005f, 0.1f);
-    c.packMaxRows = static_cast<int>(Float(L"PackHUD", L"MaxRows", static_cast<float>(c.packMaxRows), 1, 40));
-    c.packBackgroundAlpha = Float(L"PackHUD", L"BackgroundAlpha", c.packBackgroundAlpha, 0, 1);
-    c.packSelectColor = Color(L"PackHUD", L"SelectColor", c.packSelectColor);
-    c.packHintColor = Color(L"PackHUD", L"HintColor", c.packHintColor);
 
     c.foods = LoadFoods();
     LOG("config: %zu food(s) in the [Food] table", c.foods.size());
@@ -854,15 +925,6 @@ Config Load(const std::wstring& path) {
 
     // [Debug] and the test keys in [Keys] are for development only: not written into Survival.ini (add them by
     // hand to use them; the keys are listed in the developer notes).
-    c.debugKeys = Bool(L"Debug", L"DebugKeys", c.debugKeys);
-    c.debugAmount = Float(L"Debug", L"DebugAmount", c.debugAmount, 0, 100);
-    c.saveToasts = Bool(L"Debug", L"SaveToasts", c.saveToasts);
-    c.keyProbe = Key(L"Debug", L"ProbeKey", c.keyProbe);
-    c.lootTrace = Bool(L"Debug", L"LootTrace", c.lootTrace);
-    c.objectLog = Bool(L"Debug", L"ObjectLog", c.objectLog);
-    c.keyObjectLog = Key(L"Debug", L"ObjectLogKey", c.keyObjectLog);
-    c.playerLog = Bool(L"Debug", L"PlayerLog", c.playerLog);
-    c.playerLogSeconds = Float(L"Debug", L"PlayerLogSeconds", c.playerLogSeconds, 0, 3600);
     return c;
 }
 std::string KeyName(int vk) {
@@ -875,4 +937,78 @@ std::string KeyName(int vk) {
     std::snprintf(hex, sizeof hex, "0x%02X", vk);
     return hex;
 }
+
+// ---- For the ACO Mod Menu (it shows these settings; the texts are in data\ModMenu\Survival Mode.ini) ----
+
+const std::vector<ModMenuSetting>& Describe() {
+    static std::deque<std::string> strings;  // the UTF-8 copies the list points into (a deque never moves them)
+    static const std::vector<ModMenuSetting> list = [] {
+        const std::vector<DefaultSection> ini = DefaultSections();
+        std::vector<ModMenuSetting> out;
+        for (const Setting& s : kSettings) {
+            ModMenuSetting m{};
+            strings.push_back(Utf8(s.section));
+            m.section = strings.back().c_str();
+            strings.push_back(Utf8(s.key));
+            m.key = strings.back().c_str();
+            switch (s.kind) {
+                case Kind::Bool: m.type = MODMENU_BOOL; break;
+                case Kind::Float: m.type = MODMENU_NUMBER; break;
+                case Kind::Int:
+                case Kind::UInt: m.type = MODMENU_WHOLE; break;
+                case Kind::Color: m.type = MODMENU_COLOR; break;
+                case Kind::Key: m.type = MODMENU_KEY; break;
+                case Kind::Pad: m.type = MODMENU_PAD; break;
+            }
+            m.min = s.lo;
+            m.max = s.hi;
+            for (const DefaultSection& sec : ini)
+                if (_wcsicmp(sec.name.c_str(), s.section) == 0)
+                    for (const auto& [key, raw] : sec.keys)
+                        if (_wcsicmp(key.c_str(), s.key) == 0) {
+                            strings.push_back(Utf8(Trim(raw)));
+                            m.defaultValue = strings.back().c_str();
+                        }
+            out.push_back(m);
+        }
+        // The default lines of the [Food] and [Spoilage] tables, so "Restore defaults" can put them back
+        // (also under a food's old name, which an ini from an earlier version still uses).
+        for (const DefaultSection& sec : ini) {
+            if (sec.name != L"Food" && sec.name != L"Spoilage") continue;
+            for (const auto& [key, raw] : sec.keys) {
+                if (!_wcsicmp(key.c_str(), L"Enabled") || !_wcsicmp(key.c_str(), L"ShareLost") || !_wcsicmp(key.c_str(), L"RotsInto"))
+                    continue;
+                strings.push_back(Utf8(sec.name));
+                const char* section = strings.back().c_str();
+                strings.push_back(Utf8(Trim(raw)));
+                const char* line = strings.back().c_str();
+                strings.push_back(Utf8(Trim(key)));
+                out.push_back(ModMenuSetting{section, strings.back().c_str(), MODMENU_ROW, 0, 0, line});
+                for (const auto& [old, now] : kOldFoodNames)
+                    if (_stricmp(strings.back().c_str(), now) == 0) out.push_back(ModMenuSetting{section, old, MODMENU_ROW, 0, 0, line});
+            }
+        }
+        return out;
+    }();
+    return list;
+}
+
+bool Reload(Config& c, const std::wstring& section, const std::wstring& key) {
+    if (_wcsicmp(section.c_str(), L"Food") == 0 || _wcsicmp(section.c_str(), L"Spoilage") == 0) {
+        c.foods = LoadFoods();
+        LoadSpoilage(c);
+        LOG("config: [%ls] %ls changed in the Mod Menu: %zu food(s), %zu spoiling", section.c_str(), key.c_str(), c.foods.size(),
+            c.spoils.size());
+        return true;
+    }
+    for (const Setting& s : kSettings)
+        if (_wcsicmp(s.section, section.c_str()) == 0 && _wcsicmp(s.key, key.c_str()) == 0) {
+            Read(s, c);
+            LOG("config: [%ls] %ls changed in the Mod Menu", section.c_str(), key.c_str());
+            return true;
+        }
+    LOG("config: [%ls] %ls changed in the Mod Menu, but it is only read at start", section.c_str(), key.c_str());
+    return false;
+}
+
 }  // namespace config

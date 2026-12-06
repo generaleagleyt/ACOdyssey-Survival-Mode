@@ -372,7 +372,9 @@ bool Init() {
     }
     LOG("player: player data pointer at exe+0x%llX", static_cast<unsigned long long>(g_dataGlobal - Base()));
     int count = 0;
-    const uintptr_t fn = sigscan::Find(kSigMaxHealth, &count);
+    bool hooked = false;  // another plugin (e.g. ACO Research) hooked the routine first
+    const uintptr_t fn = sigscan::FindFunction(kSigMaxHealth, &count, &hooked);
+    if (hooked) LOG("player: max-health routine is already hooked by another plugin; hooking after it");
     if (count == 1) {
         MH_STATUS st = MH_Initialize();
         if ((st == MH_OK || st == MH_ERROR_ALREADY_INITIALIZED) &&
@@ -386,7 +388,8 @@ bool Init() {
     } else {
         LOG("player: max-health routine has %d matches (need 1); health not watched", count);
     }
-    const uintptr_t lv = sigscan::Find(kSigLevel, &count);
+    const uintptr_t lv = sigscan::FindFunction(kSigLevel, &count, &hooked);
+    if (hooked) LOG("player: level routine is already hooked by another plugin; hooking after it");
     if (count == 1) {
         MH_STATUS st = MH_Initialize();
         if ((st == MH_OK || st == MH_ERROR_ALREADY_INITIALIZED) &&
@@ -398,7 +401,8 @@ bool Init() {
     } else {
         LOG("player: level routine has %d matches (need 1); fast travel uses level 1", count);
     }
-    const uintptr_t set = sigscan::Find(kSigSetHealth, &count);
+    const uintptr_t set = sigscan::FindFunction(kSigSetHealth, &count, &hooked);
+    if (hooked) LOG("player: set-health routine is already hooked by another plugin; hooking after it");
     if (count == 1) {
         g_ownerOf = reinterpret_cast<OwnerFn>(CallTarget(set + kOwnerCallAt));
         g_maxOf = reinterpret_cast<MaxFn>(CallTarget(set + kMaxCallAt));
@@ -422,6 +426,8 @@ uintptr_t Character() {
     return Valid(ch) ? ch : 0;
 }
 
+bool g_positionEverFound = false;
+
 bool Position(Vec3& out) {
     const uintptr_t ch = Character();
     if (!ch) return false;
@@ -437,8 +443,11 @@ bool Position(Vec3& out) {
         if (!g_matrixKnown || !ReadMatrix(ch, m)) return false;
     }
     out = {m[12], m[13], m[14]};
+    g_positionEverFound = true;
     return true;
 }
+
+bool PositionEverFound() { return g_positionEverFound; }
 
 bool Health(int& base, float& max) {
     if (!g_healthKnown.load()) return false;

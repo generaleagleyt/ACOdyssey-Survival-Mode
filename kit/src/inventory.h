@@ -18,6 +18,20 @@ uintptr_t ManagerGlobal();
 // True while a background removal is running (one at a time).
 bool Busy();
 
+// Holds back the jobs that change the bag (remove, add, buy) while `on`: a job started meanwhile waits (up to
+// kHoldMaxWaitMs) and reads the bag only once the hold ends. Counts are not held. The mod turns this on during
+// loading screens and for a moment after: the game crashed (2026-12-06) when a bite's removal ran 2.5 s after a
+// fast travel, while the game was still tearing down the old area.
+void HoldGameCalls(bool on);
+bool GameCallsHeld();
+
+// A watched item: every bag read (count, eat, add, buy...) also counts it, so it is known without jobs of its own.
+void SetWatched(unsigned long long id);
+// Forgets the last count (after a loading screen, a menu...): WatchedCount says -1 until the next bag read.
+void ForgetWatched();
+// The watched item's count at the last bag read (-1 = not read since SetWatched/ForgetWatched), and when (GetTickCount64).
+int WatchedCount(unsigned long long* when = nullptr);
+
 // Starts a background job: removes `amount` of the first id in `wanted` that the player
 // carries, from one stack. `tag` is handed back in the result.
 bool StartRemove(const std::vector<unsigned long long>& wanted, int amount, int tag);

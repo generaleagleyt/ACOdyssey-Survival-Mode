@@ -5,21 +5,25 @@
 #include <cmath>
 #include <cstdio>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "imgui.h"
 #include "input.h"
 #include "inventory.h"
+#include "PadButtons.h"
+#include "gamepad.h"
 #include "log.h"
 #include "effects.h"
-#include "gameevents.h"
+#include "survivalevents.h"
 #include "pack.h"
+#include "fasttravel.h"
+#include "ModMenuAPI.h"
 #include "overlay.h"
 #include "player.h"
 #include "saves.h"
-#include "objectlog.h"
-#include "valuetrace.h"
+#include "torches.h"
 
 namespace survival {
 namespace {
@@ -34,14 +38,28 @@ constexpr int kMaxLogPerEvent = 150;
 constexpr float kHurtEverySec = 1.0f;         // starving damage is applied in steps this far apart
 constexpr float kStarveReportSec = 30.0f;     // while hungry or starving, a log line this often (health, cut heals)
 constexpr ULONGLONG kKillFallbackMs = 500;     // no game health change this long after starving to 0: kill directly
+constexpr ULONGLONG kQueuedBiteMs = 1500;      // an eat/drink press that met a busy bag (a count, not a bite) waits this long
 constexpr ULONGLONG kStarveDeathWaitMs = 6000; // ...and if no defeat follows this long after 0, set health to 1
-// Keys that mean "the player is playing again" (end a loading screen the game didn't report ending).
+// A loading screen the game didn't report ending is over once the character really walks: this far across the
+// ground, in small steps (a step longer than kWalkMaxStepMetres in one frame is the game placing the character,
+// not walking, and starts the count again). Keys alone don't count: the game ignores them while loading.
+constexpr float kWalkMetres = 1.0f;
+// When the "control is back" event is watched, walking ends a loading screen only if the event hasn't come this long
+// after the loading screen started (a safety net; the event came 23-33 s in on the 2026-12-04 test).
+constexpr float kNoControlsEventSeconds = 90.0f;
+constexpr float kWalkMaxStepMetres = 3.0f;
+// Only if the character's position can't be found at all: these keys end a loading screen instead.
 constexpr int kGameplayKeys[] = {'W', 'A', 'S', 'D', VK_SPACE, VK_SHIFT, VK_LBUTTON, VK_RBUTTON};
 
 // Pack panel layout, in rows of [PackHUD] RowHeight.
 constexpr float kPackPaddingRows = 0.35f;   // empty space around the panel's contents
 constexpr float kPackHintGapRows = 0.25f;   // gap above the key hints
 constexpr float kPackSelectAlpha = 0.30f;   // opacity of the selected row's highlight
+
+// Shop tiles: the drachma coin left of the price, sized and spaced in heights of the price text.
+constexpr float kCoinSize = 1.15f;
+constexpr float kCoinGap = 0.30f;
+constexpr float kFastTravelLogSec = 10.0f;  // refused fast-travel checks are counted into the log this often
 
 // Message texts.
 constexpr const char* kVerbEat = "Ate";
@@ -67,8 +85,8 @@ constexpr const char* kMsgNoShopItemFmt = "No %s set to sell ([Shop] in Survival
 constexpr const char* kMsgShopLocked = "Buying and storing unlock after you eat one food from a stack of 2 or more";
 constexpr const char* kMsgShopUnlocked = "Shop meals unlocked (the safety check passed)";
 constexpr const char* kMsgShopBroken = "The game took more drachmae than the price; buying is now off. Please send Survival.log";
-constexpr const char* kMsgObjectLogMark = "[object log] marked; results in Survival.log in 3 s";
 constexpr const char* kMsgUnavailable = "Eating is off this time (details in Survival.log)";
+constexpr const char* kMsgWaitSettleFmt = "The game is still loading: you %s in a moment";  // "eat"/"drink"
 // Pack texts.
 constexpr const char* kPackTitle = "Survival pack";
 constexpr const char* kPackEmpty = "Empty";
@@ -94,7 +112,7 @@ constexpr const char* kMsgTired = "You are tired: you move slower";
 constexpr const char* kMsgExhausted = "You are exhausted: too weak to fight. Rest (meditate)!";
 constexpr const char* kMsgRested = "You are no longer tired";
 // Shop tiles ([ShopHUD]).
-constexpr const char* kShopInfoFmt = "%d dr  \xC2\xB7  %s";  // price, state
+constexpr const char* kShopInfoFmt = "%d  \xC2\xB7  %s";  // price (after a drawn drachma coin), state
 constexpr const char* kShopStockFmt = "%d left";
 constexpr const char* kShopSoldOutFmt = "sold out, ~%d min";
 constexpr const char* kShopSkinFmt = "%d/%d";
@@ -182,6 +200,12 @@ bool g_inShop = false;    // a merchant's shop menu is open: the eat/drink keys 
 bool g_loading = false;   // a loading screen is showing: bars hidden, meters pause
 bool g_metersRunning = false;  // the meters drain this frame (not paused by a menu, loading or focus)
 ULONGLONG g_loadingSince = 0;  // GetTickCount64 when it started
+bool g_walkHave = false;        // ...g_walkFrom holds the character's position last frame
+player::Vec3 g_walkFrom{};
+float g_walked = 0.0f;          // ...metres walked since (small steps only)
+bool g_controlsEvent = false;   // the game's "world transition over" event is watched: it ends loading screens
+ULONGLONG g_controlsBackAt = 0; // ...when it came during this loading screen (0 = not yet)
+ULONGLONG g_settledAt = 0;      // bag changes are held until then ([Debug] SettleAfterLoadingSeconds after a loading screen)
 bool g_haveTravelFrom = false;  // the player's position when the loading screen started is known
 player::Vec3 g_travelFrom{};
 uintptr_t g_travelChar = 0;     // the character it was measured on (a loaded save brings a new one)
@@ -251,9 +275,8 @@ std::wstring SlotPath(unsigned slot) { return g_dir + L"SurvivalSaves\\" + std::
 std::wstring SharedPath() { return g_dir + L"Survival.state"; }
 
 void ResetToStart() {
-    g_meters[kFood].value = g_cfg.startFood;
-    g_meters[kDrink].value = g_cfg.startDrink;
-    g_meters[kEnergy].value = g_cfg.startEnergy;
+    // A save the mod hasn't seen yet starts with full meters.
+    for (Meter& m : g_meters) m.value = 100.0f;
     pack::Reset();
     g_stock[0] = static_cast<float>(g_cfg.shopStockFood);
     g_stock[1] = static_cast<float>(g_cfg.shopStockDrink);
@@ -359,6 +382,8 @@ void ChargeTravel(float metres) {
 
 // A loading screen ended: how far the player was carried (fast travel).
 void OnLoadingOver() {
+    // Bag changes wait until the game has settled (see Config::settleAfterLoadingSeconds); a press meanwhile waits too.
+    g_settledAt = GetTickCount64() + static_cast<ULONGLONG>(g_cfg.settleAfterLoadingSeconds * 1000.0f);
     if (g_cfg.playerLog) player::LogState("loading screen over");
     player::Vec3 to{};
     if (!g_haveTravelFrom) {
@@ -386,6 +411,7 @@ void OnSaveEvent(const saves::Event& e) {
         g_inShop = false;
         g_travelPending = false;  // the save's own meters win
         ForgetLeather();
+        torches::Reset("a save was loaded");
         ResetToStart();
         int n = ReadState(SlotPath(e.slot));
         LOG("save: slot %u loaded -> %s (food %.1f, drink %.1f, energy %.1f; pack %d item(s), waterskin %d/%d)", e.slot,
@@ -651,17 +677,13 @@ bool TrySwimRefill() {
     return true;
 }
 
-// [Debug] SwimProbe: a memory snapshot per drink key press, named by number and height (research).
-void SwimProbe() {
-    static int n = 0;
-    player::Vec3 p{};
-    const bool known = player::Position(p);
-    CreateDirectoryW((g_dir + L"SurvivalSaves\\probe").c_str(), nullptr);
-    wchar_t name[96];
-    swprintf_s(name, L"SurvivalSaves\\probe\\%02d_h%.1f.bin", ++n, known ? p.z : 0.0f);
-    const bool ok = player::DumpProbe((g_dir + name).c_str());
-    LOG("probe: snapshot %02d at height %.2f m %s", n, known ? p.z : 0.0f, ok ? "written" : "failed (no character)");
-}
+// A bite in progress (the press that started it is answered; more presses meanwhile are ignored), and a press that
+// arrived while the bag was busy with something else (a background count: torches, hunting, spoilage), which runs
+// as soon as the bag is free. Before 0.3.0's release the press was lost: the first H after a loading screen often
+// met the torch count.
+bool g_biteInFlight = false;
+int g_queuedBite = -1;  // kFood / kDrink, -1 = none
+ULONGLONG g_queuedAt = 0;
 
 void TryConsume(int meter) {
     if (meter == kDrink && !g_inShop && TrySwimRefill()) return;
@@ -685,9 +707,38 @@ void TryConsume(int meter) {
         AddToast(kMsgUnavailable);
         return;
     }
-    if (inventory::Busy()) return;  // the previous bite is still being taken
+    if (inventory::Busy()) {
+        if (!g_biteInFlight) {  // busy with a background job: take the bite once it is done
+            g_queuedBite = meter;
+            g_queuedAt = GetTickCount64();
+        }
+        return;  // (the previous bite is still being taken: this press is ignored)
+    }
     std::vector<unsigned long long> order = EatOrder(meter, BagPool());
-    if (order.empty() || !inventory::StartConsumeOne(order, meter)) AddToast(meter == kDrink ? kMsgNoDrink : kMsgNoFood);
+    if (!order.empty() && inventory::StartConsumeOne(order, meter)) {
+        g_biteInFlight = true;
+        if (inventory::GameCallsHeld()) {  // taken once the game has settled after a loading screen
+            char msg[96];
+            std::snprintf(msg, sizeof msg, kMsgWaitSettleFmt, meter == kDrink ? "drink" : "eat");
+            AddToast(msg);
+        }
+    } else {
+        AddToast(meter == kDrink ? kMsgNoDrink : kMsgNoFood);
+    }
+}
+
+void RunQueuedBite() {
+    if (!inventory::Busy()) g_biteInFlight = false;  // (in case a bite's result never came back)
+    if (g_queuedBite < 0) return;
+    if (GetTickCount64() - g_queuedAt > kQueuedBiteMs) {
+        LOG("eat: a key press waited %llu ms for the bag and was dropped", kQueuedBiteMs);
+        g_queuedBite = -1;
+        return;
+    }
+    if (inventory::Busy()) return;
+    const int meter = g_queuedBite;
+    g_queuedBite = -1;
+    TryConsume(meter);
 }
 
 // ---- Pack actions (keys work while the pack panel is open) ----
@@ -827,10 +878,6 @@ void OnLeatherCount(const inventory::Result& r) {
         return;
     }
     const int now = r.itemCount;
-    if (g_cfg.lootTrace) {  // research: slot 0 = leather (animals), slot 1 = drachmae (containers)
-        if (r.slotAddr && valuetrace::Armed(0) != r.slotAddr) valuetrace::Arm(0, r.slotAddr);
-        if (r.slotAddr2 && valuetrace::Armed(1) != r.slotAddr2) valuetrace::Arm(1, r.slotAddr2);
-    }
     if (g_leatherKnown < 0) {
         static bool reported = false;
         if (!reported) LOG("hunting: watching leather in the bag (you carry %d)", now);
@@ -875,30 +922,9 @@ void OnMeatAdded(const inventory::Result& r) {
 
 // Checks the bag's leather now and then during play; any menu, shop or loading screen forgets the count
 // (dismantling, crafting and buying change leather there), so only leather picked up in the world counts.
-// [Debug] LootTrace: writes the value trace saw to the leather count (which game code added it). Stopped in menus,
-// and set again now and then so threads the game started since are traced too.
-void UpdateLootTrace(float dt, bool calm) {
-    static float sinceArm = 0.0f;
-    for (const valuetrace::Hit& h : valuetrace::TakeHits()) {
-        std::string chain;
-        for (const std::string& f : h.frames) chain += f + " ";
-        LOG("trace: %s count written (now %d) by thread %u: %s", h.slot == 0 ? "leather" : h.slot == 1 ? "drachmae" : "?",
-            h.value, h.thread, chain.c_str());
-        LOG("trace:   %s", h.regs.c_str());
-    }
-    if (!calm) {
-        valuetrace::Disarm();
-        sinceArm = 0.0f;
-    } else if ((sinceArm += dt) > 30.0f) {
-        sinceArm = 0.0f;
-        valuetrace::Refresh();
-    }
-}
-
 void UpdateHunting(float dt) {
     if (!g_cfg.hunting || !g_active || !inventory::Available()) return;
     const bool calm = g_metersRunning && !HiddenByMenu() && !g_inShop && !g_loading && g_menusOpen == 0 && g_pausePages == 0;
-    if (g_cfg.lootTrace) UpdateLootTrace(dt, calm);
     if (!calm) {
         if (g_leatherKnown >= 0 || g_leatherAskGen == g_leatherGen) ForgetLeather();
         g_sinceLeatherCheck = 0.0f;
@@ -917,7 +943,7 @@ void UpdateHunting(float dt) {
     g_sinceLeatherCheck = 0.0f;
     g_leatherAskGen = g_leatherGen;
     inventory::StartCount(g_cfg.huntLeatherId, kTagLeatherCount,
-                          g_cfg.lootTrace || g_cfg.huntSkipWithMoney ? g_cfg.shopCurrencyId : 0);
+                          g_cfg.huntSkipWithMoney ? g_cfg.shopCurrencyId : 0);
 }
 
 // ---- Spoilage: every [Spoilage] food carried loses a share now and then (rotting ones become Rotten Meat) ----
@@ -957,6 +983,15 @@ void OnSpoilResult(const inventory::Result& r) {
 }
 
 // Runs the spoilage clock (play time only) and, during calm play, one job step at a time.
+// ---- Torches: the torch pulled out with T is a Torch item from the bag (src/torches.cpp) ----
+
+void UpdateTorches() {
+    const bool quiet = g_active && !g_loading;
+    const bool calm = quiet && !HiddenByMenu() && !g_inShop && g_menusOpen == 0 && g_pausePages == 0;
+    torches::Frame(player::Character(), quiet, calm);
+    if (const char* m = torches::TakeMessage()) AddToast(m);
+}
+
 void UpdateSpoilage(float dt) {
     if (!g_cfg.spoilage || !g_active || g_cfg.spoils.empty() || !inventory::Available()) return;
     if (g_spoilTimer.size() != g_cfg.spoils.size()) g_spoilTimer.assign(g_cfg.spoils.size(), 0.0f);
@@ -982,6 +1017,8 @@ void UpdateSpoilage(float dt) {
 }
 
 void OnConsumed(const inventory::Result& r) {
+    if (r.tag == kFood || r.tag == kDrink) g_biteInFlight = false;
+    if (torches::OnResult(r)) return;
     switch (r.tag) {
         case kTagBuyMeal:
         case kTagBuyDrink: OnBought(r); return;
@@ -1053,7 +1090,7 @@ void KeepAfterMeditation(int m, float before);
 void OnGameEvent(const gameevents::Event& e) {
     static int logged[gameevents::kKindCount] = {};
     if (logged[e.kind] < kMaxLogPerEvent && ++logged[e.kind]) {
-        char during[48] = "";
+        char during[64] = "";
         if (g_loading) std::snprintf(during, sizeof during, " (%.1f s into a loading screen)", (e.tick - g_loadingSince) / 1000.0);
         LOG("event: %s (created by code at exe+0x%llX)%s%s%s", gameevents::Name(e.kind), static_cast<unsigned long long>(e.caller),
             during, g_active ? "" : " (no save loaded; ignored)", logged[e.kind] == kMaxLogPerEvent ? " [last log line for this event]" : "");
@@ -1062,18 +1099,27 @@ void OnGameEvent(const gameevents::Event& e) {
     if (e.kind == gameevents::LoadingStarted || e.kind == gameevents::LoadingEnded) {
         g_loading = e.kind == gameevents::LoadingStarted;
         if (g_loading) {
+            torches::Reset("loading screen");
             FinishTravelNow();
             // No menu survives a loading screen (fast travel from the map may send fewer "closed" than "opened").
             if (g_menusOpen || g_pausePages) LOG("loading screen: %d menu(s) and %d Esc page(s) still counted; cleared", g_menusOpen, g_pausePages);
             g_menusOpen = 0;
             g_pausePages = 0;
             g_loadingSince = e.tick;
+            g_walkHave = false;
+            g_walked = 0.0f;
+            g_controlsBackAt = 0;
             g_haveTravelFrom = (g_cfg.playerLog || g_cfg.travel) && player::Position(g_travelFrom);
             g_travelChar = player::Character();
             if (g_cfg.playerLog) player::LogState("loading screen started");
         }
         LOG("loading screen %s (food %.1f, drink %.1f, energy %.1f)", g_loading ? "started: meters paused, bars hidden" : "ended",
             g_meters[kFood].value, g_meters[kDrink].value, g_meters[kEnergy].value);
+        return;
+    }
+    // The game hands control back (the HUD follows a moment later): the bars return LoadingEndDelay after this.
+    if (e.kind == gameevents::WorldTransitionEnd) {
+        if (g_loading && !g_controlsBackAt) g_controlsBackAt = e.tick;
         return;
     }
     if (!g_active) return;
@@ -1129,6 +1175,7 @@ void OnGameEvent(const gameevents::Event& e) {
         return;
     }
     if (e.kind != gameevents::MeditationStart && e.kind != gameevents::MeditationEnd) return;
+    if (!g_cfg.meditation && !g_meditating) return;  // switched off ([Meditation] Enabled, settings menu)
     if (e.kind == gameevents::MeditationStart) {
         if (!g_meditating) {
             g_medLive[0] = g_medLive[1] = g_medLive[2] = 0.0f;
@@ -1339,7 +1386,9 @@ void UpdateEnergyEffects(float dt) {
     const int tier = !on ? 0 : energy <= 0.0f ? 2 : energy < g_cfg.effTiredAt ? 1 : 0;
     player::SetSpeed(tier == 2 ? g_cfg.effSpeedWhenExhausted : tier == 1 ? g_cfg.effSpeedWhenTired : 1.0f);
     std::vector<int> keys;
-    if (on && !HiddenByMenu()) {
+    // Never in a menu (a click there is for the menu), whatever the HUD settings say.
+    const bool inMenu = g_menusOpen > 0 || g_pausePages > 0 || g_inShop || ModMenu_IsOpenNow();
+    if (on && !inMenu) {
         if (tier >= 1) keys = g_cfg.effTiredBlockKeys;
         if (tier == 2) keys.insert(keys.end(), g_cfg.effExhaustedBlockKeys.begin(), g_cfg.effExhaustedBlockKeys.end());
     }
@@ -1444,7 +1493,7 @@ void UpdateTravelDrain(float dt) {
 }
 
 // Small line-art icons left of the bars, drawn (no image files), centred on `c`, `s` pixels tall.
-enum Icon { kIconLoaf, kIconJar, kIconMoon, kIconSkin };
+enum Icon { kIconLoaf, kIconJar, kIconMoon, kIconSkin, kIconCoin };
 
 void IconShape(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col, ImU32 cut) {
     switch (icon) {
@@ -1477,6 +1526,14 @@ void IconShape(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col, ImU32 cu
             dl->AddRectFilled(ImVec2(c.x - 0.13f * s, c.y - 0.36f * s), ImVec2(c.x + 0.13f * s, c.y - 0.29f * s), col);
             dl->PathArcTo(ImVec2(c.x, c.y + 0.05f * s), 0.48f * s, 3.14159265f * 1.08f, 3.14159265f * 1.92f, 16);
             dl->PathStroke(col, ImDrawFlags_None, t);
+            break;
+        }
+        case kIconCoin: {  // a drachma: a round coin with a struck inner ring and a delta (the game's coins say "ΔΡ")
+            const float r = 0.5f * s, t = s * 0.08f > 1.0f ? s * 0.08f : 1.0f;
+            dl->AddCircleFilled(c, r, col, 24);
+            dl->AddCircle(c, r * 0.74f, cut, 24, t);
+            dl->AddTriangle(ImVec2(c.x, c.y - 0.20f * s), ImVec2(c.x - 0.19f * s, c.y + 0.15f * s), ImVec2(c.x + 0.19f * s, c.y + 0.15f * s),
+                            cut, t);
             break;
         }
         case kIconMoon: {  // a crescent opening to the upper right
@@ -1620,7 +1677,7 @@ void DrawShopTiles(ImDrawList* dl, float W, float H, POINT m, bool clicked) {
     struct Tile {
         int what;
         Icon icon;
-        std::string name, info;
+        std::string name, info;  // info: "<price>  ·  <state>", drawn after a coin
         bool bad;
     };
     std::vector<Tile> tiles;
@@ -1667,8 +1724,13 @@ void DrawShopTiles(ImDrawList* dl, float W, float H, POINT m, bool clicked) {
         for (char& ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         Shadowed(dl, px, ImVec2(cx - TextWidth(px, name.c_str()) * 0.5f, y + th * 0.68f - px * 0.5f),
                  Rgb(g_cfg.shopHudTitleColor, 0.95f), name.c_str());
-        Shadowed(dl, info, ImVec2(cx - TextWidth(info, t.info.c_str()) * 0.5f, y + th * 0.84f - info * 0.5f),
-                 t.bad ? Rgb(g_cfg.shopHudSoldOutColor, 0.95f) : Rgb(g_cfg.shopHudInfoColor, 0.95f), t.info.c_str());
+        {  // the price line: a drachma coin, then "price  ·  state", centred together
+            const float coin = info * kCoinSize, gapc = info * kCoinGap;
+            const float left = cx - (coin + gapc + TextWidth(info, t.info.c_str())) * 0.5f, ty = y + th * 0.84f - info * 0.5f;
+            DrawIcon(dl, kIconCoin, ImVec2(left + coin * 0.5f, ty + info * 0.52f), coin, Rgb(g_cfg.shopHudIconColor, 0.95f));
+            Shadowed(dl, info, ImVec2(left + coin + gapc, ty),
+                     t.bad ? Rgb(g_cfg.shopHudSoldOutColor, 0.95f) : Rgb(g_cfg.shopHudInfoColor, 0.95f), t.info.c_str());
+        }
         if (hover && clicked) {
             LOG("shop: tile '%s' clicked", t.name.c_str());
             ShopClick(t.what);
@@ -1676,6 +1738,59 @@ void DrawShopTiles(ImDrawList* dl, float W, float H, POINT m, bool clicked) {
         y += th + gap;
     }
     g_shopHover = hoverAny;
+}
+
+// Settings changed in the ACO Mod Menu, waiting for the next frame.
+std::mutex g_changedLock;
+std::vector<std::pair<std::wstring, std::wstring>> g_changed;
+
+// Gamepad: hold [Gamepad] Hold, press Eat or Drink. Only in the game world (in menus the pad moves the cursor);
+// while a combo works, gamepad.cpp keeps its second button from the game.
+void PadCombos(bool focused) {
+    static unsigned was = 0;
+    static int logged = 0;
+    const bool live = g_cfg.padEnabled && focused && g_active && g_cfg.eating && g_menusOpen == 0 && g_pausePages == 0 &&
+                      !g_inShop && !g_loading;
+    const unsigned hold = static_cast<unsigned>(g_cfg.padHold);
+    const unsigned eat = static_cast<unsigned>(g_cfg.padEat), drink = static_cast<unsigned>(g_cfg.padDrink);
+    gamepad::SetCombos({{hold, eat}, {hold, drink}}, live);
+    if (!g_cfg.padEnabled) return;
+    const unsigned pad = gamepad::Read();
+    const unsigned fresh = pad & ~was;
+    was = pad;
+    if (fresh && logged < 40) {  // the first presses of a session, to check a player's pad from their log
+        ++logged;
+        std::string names;
+        for (unsigned bit = 1; bit <= padbuttons::kRT; bit <<= 1)
+            if (fresh & bit) names += std::string(names.empty() ? "" : " + ") + padbuttons::Name(bit);
+        LOG("gamepad: pressed %s (holding 0x%05X)%s", names.c_str(), pad, live ? "" : " (combos off: menu, loading or not focused)");
+    }
+    if (!live || (pad & hold) != hold) return;
+    if (eat && (fresh & eat)) {
+        LOG("gamepad: %s + %s: eat", padbuttons::Name(hold), padbuttons::Name(eat));
+        TryConsume(kFood);
+    }
+    if (drink && (fresh & drink)) {
+        LOG("gamepad: %s + %s: drink", padbuttons::Name(hold), padbuttons::Name(drink));
+        TryConsume(kDrink);
+    }
+}
+
+// After a change in the Mod Menu: values the mod keeps outside g_cfg follow it.
+void ApplyConfig() {
+    static bool hudVisible = g_cfg.hudVisible;  // the show/hide key's state is left alone unless this changes
+    if (hudVisible != g_cfg.hudVisible) g_hudVisible = hudVisible = g_cfg.hudVisible;
+    g_meters[kFood].hours = g_cfg.foodHours;
+    g_meters[kDrink].hours = g_cfg.drinkHours;
+    g_meters[kEnergy].hours = g_cfg.energyHours;
+    g_meters[kFood].color = g_cfg.hudFoodColor;
+    g_meters[kDrink].color = g_cfg.hudDrinkColor;
+    g_meters[kEnergy].color = g_cfg.hudEnergyColor;
+    pack::SetLimits(g_cfg.packSlots, g_cfg.packWaterSkin, g_cfg.packWaterSkinSips);
+    g_water.drink = g_cfg.packSipDrink;
+    for (int m : {kFood, kDrink}) g_stock[m] = std::min(g_stock[m], static_cast<float>(StockMax(m)));
+    fasttravel::SetAllowed(g_cfg.allowFastTravel);
+    torches::Configure(g_cfg.torchItems, g_cfg.torchPopup);
 }
 
 void Draw(HWND hwnd, bool focused) {
@@ -1760,11 +1875,15 @@ void Draw(HWND hwnd, bool focused) {
 
 }  // namespace
 
-void Init(const Config& cfg, const std::wstring& dir, bool perSaveAvailable) {
+void Init(const Config& cfg, const std::wstring& dir, bool perSaveAvailable, bool controlsEvent) {
+    g_controlsEvent = controlsEvent;
+    if (!controlsEvent) LOG("loading screens: the game's \"control is back\" event isn't watched; walking ends them instead");
     g_cfg = cfg;
     g_dir = dir;
     g_hudVisible = cfg.hudVisible;
     g_testKey = reinterpret_cast<TestKeyFn>(GetProcAddress(GetModuleHandleW(nullptr), "SurvivalTest_KeyDown"));
+    fasttravel::SetAllowed(cfg.allowFastTravel);
+    torches::Configure(cfg.torchItems, cfg.torchPopup);
     g_meters[kFood] = {"Food", 0, cfg.foodHours, cfg.hudFoodColor};
     g_meters[kDrink] = {"Drink", 0, cfg.drinkHours, cfg.hudDrinkColor};
     g_meters[kEnergy] = {"Energy", 0, cfg.energyHours, cfg.hudEnergyColor};
@@ -1784,6 +1903,16 @@ void Init(const Config& cfg, const std::wstring& dir, bool perSaveAvailable) {
         g_active = true;
         LOG("meters: shared mode (one set for all saves); loaded %d value(s)", n);
     }
+}
+
+void SettingChanged(const char* section, const char* key) {
+    auto wide = [](const char* u) {
+        wchar_t w[256] = {};
+        MultiByteToWideChar(CP_UTF8, 0, u ? u : "", -1, w, 256);
+        return std::wstring(w);
+    };
+    std::lock_guard<std::mutex> lock(g_changedLock);
+    if (g_changed.size() < 512) g_changed.emplace_back(wide(section), wide(key));
 }
 
 void Frame(float dt, HWND gameWindow) {
@@ -1808,7 +1937,9 @@ void Frame(float dt, HWND gameWindow) {
         g_dirty = true;
     }
 
-    if (Pressed(g_cfg.keyToggleHud, focused)) {
+    // While the Mod Menu is open, keys typed there are not the mod's keys.
+    const bool keys = focused && !ModMenu_IsOpenNow();
+    if (Pressed(g_cfg.keyToggleHud, keys)) {
         // If the bars aren't showing for any reason, show them (and switch the meters back on).
         const bool showing = g_hudVisible && g_active && !HiddenByMenu();
         if (showing) {
@@ -1829,36 +1960,40 @@ void Frame(float dt, HWND gameWindow) {
     }
     if (g_cfg.debugKeys && g_active) {
         char msg[96];
-        if (Pressed(g_cfg.keyDebugEat, focused)) {
+        if (Pressed(g_cfg.keyDebugEat, keys)) {
             g_meters[kFood].value += g_cfg.debugAmount;
             Clamp(g_meters[kFood]);
             std::snprintf(msg, sizeof msg, "[debug] Food +%.0f", g_cfg.debugAmount);
             AddToast(msg);
             LOG("debug: test key: %s (food %.1f)", msg, g_meters[kFood].value);
         }
-        if (Pressed(g_cfg.keyDebugDrink, focused)) {
+        if (Pressed(g_cfg.keyDebugDrink, keys)) {
             g_meters[kDrink].value += g_cfg.debugAmount;
             Clamp(g_meters[kDrink]);
             std::snprintf(msg, sizeof msg, "[debug] Drink +%.0f", g_cfg.debugAmount);
             AddToast(msg);
             LOG("debug: test key: %s (drink %.1f)", msg, g_meters[kDrink].value);
         }
-        if (Pressed(g_cfg.keyDebugRefill, focused)) {
+        if (Pressed(g_cfg.keyDebugRefill, keys)) {
             for (Meter& m : g_meters) m.value = 100;
             AddToast("[debug] All meters refilled");
             LOG("debug: test key: all meters refilled");
         }
     }
     if (g_active && g_cfg.eating) {
-        if (Pressed(g_cfg.keyEat, focused)) TryConsume(kFood);
-        if (Pressed(g_cfg.keyDrink, focused)) TryConsume(kDrink);
+        if (Pressed(g_cfg.keyEat, keys)) TryConsume(kFood);
+        if (Pressed(g_cfg.keyDrink, keys)) TryConsume(kDrink);
+        RunQueuedBite();
+    } else {
+        g_queuedBite = -1;
     }
+    PadCombos((focused || g_testKey != nullptr) && !ModMenu_IsOpenNow());  // the stand-in game is never in front
     if (g_active && g_cfg.pack) {
         // Every key is read each frame (so a held key isn't seen as a new press later); acted on only while open.
-        const bool open = Pressed(g_cfg.keyPackOpen, focused), up = Pressed(g_cfg.keyPackUp, focused);
-        const bool down = Pressed(g_cfg.keyPackDown, focused), use = Pressed(g_cfg.keyPackUse, focused);
-        const bool out = Pressed(g_cfg.keyPackTakeOut, focused), drop = Pressed(g_cfg.keyPackDrop, focused);
-        const bool store = Pressed(g_cfg.keyPackStore, focused);
+        const bool open = Pressed(g_cfg.keyPackOpen, keys), up = Pressed(g_cfg.keyPackUp, keys);
+        const bool down = Pressed(g_cfg.keyPackDown, keys), use = Pressed(g_cfg.keyPackUse, keys);
+        const bool out = Pressed(g_cfg.keyPackTakeOut, keys), drop = Pressed(g_cfg.keyPackDrop, keys);
+        const bool store = Pressed(g_cfg.keyPackStore, keys);
         if (open) {
             g_packOpen = !g_packOpen;
             LOG("pack: %s (%d/%d items, waterskin %d/%d)", g_packOpen ? "opened" : "closed", pack::Total(), pack::Slots(),
@@ -1875,14 +2010,39 @@ void Frame(float dt, HWND gameWindow) {
             if (store) PackStore();
         }
     }
-    // Fallback end of a loading screen: the player moves after it has lasted a moment.
-    if (g_loading && (GetTickCount64() - g_loadingSince) / 1000.0f >= g_cfg.hudLoadingMinSeconds) {
+    // End of a loading screen: a moment after the game hands back control.
+    if (g_loading && g_controlsBackAt && (GetTickCount64() - g_controlsBackAt) / 1000.0f >= g_cfg.hudLoadingEndDelay) {
+        g_loading = false;
+        LOG("loading screen over: the game handed back control %.1f s after it started, %.1f s ago (food %.1f, drink %.1f, energy %.1f)",
+            (g_controlsBackAt - g_loadingSince) / 1000.0, (GetTickCount64() - g_controlsBackAt) / 1000.0, g_meters[kFood].value,
+            g_meters[kDrink].value, g_meters[kEnergy].value);
+        OnLoadingOver();
+    }
+    // Fallback end of a loading screen: after it has lasted a moment, the character walks. With the game's own
+    // signal watched, walking counts only if that signal never came (it comes first, and walking would beat the delay).
+    const float loadingFor = (GetTickCount64() - g_loadingSince) / 1000.0f;
+    if (g_loading && !g_controlsBackAt && loadingFor >= (g_controlsEvent ? kNoControlsEventSeconds : g_cfg.hudLoadingMinSeconds)) {
         bool moved = false;
-        for (int vk : kGameplayKeys) moved |= g_testKey ? g_testKey(vk) != 0 : focused && (GetAsyncKeyState(vk) & 0x8000) != 0;
+        player::Vec3 p{};
+        if (player::Position(p)) {
+            if (g_walkHave) {
+                const float step = std::hypot(p.x - g_walkFrom.x, p.y - g_walkFrom.y);  // across the ground
+                g_walked = step > kWalkMaxStepMetres ? 0.0f : g_walked + step;
+            }
+            g_walkFrom = p;
+            g_walkHave = true;
+            moved = g_walked >= kWalkMetres;
+        } else {
+            g_walkHave = false;
+            g_walked = 0.0f;
+            if (!player::PositionEverFound())  // the position was never found this session: keys are all there is
+                for (int vk : kGameplayKeys) moved |= g_testKey ? g_testKey(vk) != 0 : focused && (GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
         if (moved) {
             g_loading = false;
-            LOG("loading screen over: you moved %.1f s after it started (food %.1f, drink %.1f, energy %.1f)",
-                (GetTickCount64() - g_loadingSince) / 1000.0, g_meters[kFood].value, g_meters[kDrink].value, g_meters[kEnergy].value);
+            LOG("loading screen over: you moved %.1f s after it started (%s; food %.1f, drink %.1f, energy %.1f)",
+                (GetTickCount64() - g_loadingSince) / 1000.0, g_walkHave ? "the character walked" : "a key, the position is unknown",
+                g_meters[kFood].value, g_meters[kDrink].value, g_meters[kEnergy].value);
             OnLoadingOver();
         }
     }
@@ -1891,6 +2051,7 @@ void Frame(float dt, HWND gameWindow) {
         g_sincePlayerLog = 0.0f;
         player::LogState("regular check");
     }
+    inventory::HoldGameCalls(g_loading || GetTickCount64() < g_settledAt);
     for (inventory::Result r; inventory::PollResult(r);) OnConsumed(r);
     for (const gameevents::Event& e : gameevents::Poll()) OnGameEvent(e);
     UpdateEffects();
@@ -1900,15 +2061,7 @@ void Frame(float dt, HWND gameWindow) {
     UpdateEnergyEffects(dt);
     UpdateHunting(dt);
     UpdateSpoilage(dt);
-    if (g_cfg.keyProbe && Pressed(g_cfg.keyProbe, focused)) SwimProbe();
-    if (objectlog::Active()) {
-        if (Pressed(VK_ESCAPE, focused)) objectlog::Mark("Esc");
-        if (Pressed(g_cfg.keyObjectLog, focused)) {
-            objectlog::Mark("object log key");
-            AddToast(kMsgObjectLogMark);
-        }
-        objectlog::Frame();
-    }
+    UpdateTorches();
     if (g_loading && g_cfg.hudHideWhileLoading)  // hidden messages keep their full time for after loading
         for (Toast& t : g_toasts) t.until += dt;
     while (!g_toasts.empty() && g_toasts.front().until < g_clock) g_toasts.pop_front();
@@ -1923,5 +2076,21 @@ void Frame(float dt, HWND gameWindow) {
         }
     }
     Draw(gameWindow, focused);
+
+    // Settings the Mod Menu changed (it tells us on the render thread; applied here, between frames).
+    std::vector<std::pair<std::wstring, std::wstring>> changed;
+    {
+        std::lock_guard<std::mutex> lock(g_changedLock);
+        changed.swap(g_changed);
+    }
+    bool reloaded = false;
+    for (const auto& [section, key] : changed) reloaded |= config::Reload(g_cfg, section, key);
+    if (reloaded) ApplyConfig();
+
+    static float sinceTravelLog = 0.0f;
+    if ((sinceTravelLog += dt) >= kFastTravelLogSec) {
+        sinceTravelLog = 0.0f;
+        if (const int n = fasttravel::TakeRefusals()) LOG("fast travel: the game asked %d time(s) while it is off: answered 'locked'", n);
+    }
 }
 }  // namespace survival

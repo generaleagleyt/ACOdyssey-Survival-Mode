@@ -1,15 +1,11 @@
 #pragma once
-// Watches the game create some of its event objects (meditation, player death, menus) by
-// hooking their constructors, and the Esc menu page's constructor and destructor.
-// See the developer notes for how they are found.
-#include <windows.h>
-
-#include <cstdint>
-#include <vector>
+// The game events Survival Mode listens to (the kit's gameevents module hooks them; an event's kind is its place in
+// this list). Each line of the list in survivalevents.cpp matches one name here, in the same order.
+#include "gameevents.h"
 
 namespace gameevents {
 
-enum Kind {
+enum Kind : int {
     MeditationStart,
     MeditationEnd,
     PlayerDeath,
@@ -28,7 +24,6 @@ enum Kind {
     // opens, deleted when it closes.
     EscPageOpened,
     EscPageClosed,
-    PauseViewModelCreated,    // logged only; its constructor gives the object log the view-model base
     ShopEnter,                // a merchant's shop menu opened
     ShopExit,
     LoadingStarted,           // a loading screen began (loading a save, fast travel...)
@@ -39,23 +34,13 @@ enum Kind {
     PlayerSpawn,
     LoadingIconShown,
     LoadingIconBlocked,
+    // The player has control again after a loading screen (the HUD comes back 2-3 s after the picture fades in).
+    // Found with the event timeline (2026-12-04, now in the ACO Research plugin): 0.4-1.3 s before the player's own
+    // "I can move" mark on 3 save loads and 2 fast travels.
+    WorldTransitionEnd,
     kKindCount
 };
-const char* Name(Kind k);
 
-// Finds and hooks the constructors. Returns true for each kind that is watched.
-void Install(bool watch[kKindCount]);
-
-// The shared starting routine the constructor of `k` calls first (0 = unknown). For the object log.
-uintptr_t BaseOf(Kind k);
-
-struct Event {
-    Kind kind;
-    ULONGLONG tick;    // GetTickCount64 when the game created the event
-    uintptr_t caller;  // exe offset of the code that created it (for the log)
-};
-// Events since the last call. Repeats of the same kind within a moment are merged
-// (the game builds each event more than once).
-std::vector<Event> Poll();
+extern const Watch kSurvivalEvents[kKindCount];
 
 }  // namespace gameevents

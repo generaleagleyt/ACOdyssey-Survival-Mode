@@ -19,6 +19,8 @@ constexpr int kVerifyTries = 12;          // checks that the item really left th
 constexpr DWORD kVerifyStepMs = 50;       // ...this far apart (the Hash Item Remover uses the same)
 constexpr DWORD kRemoveTimeoutMs = 15000; // give up waiting for the game's remove routine
 constexpr int kMaxSlots = 32768;          // the bag header can describe at most 2^15 slots
+constexpr DWORD kHoldStepMs = 50;         // a held job checks this often whether the hold is over...
+constexpr DWORD kHoldMaxWaitMs = 120000;  // ...and gives up after this long (a loading screen can last 40 s and more)
 
 // ---- Game fingerprints (Steam 1.5.6). Each must match exactly once. ---------------
 // "inventory list": loads the inventory-manager pointer, then calls two lookups.
@@ -82,6 +84,7 @@ TestRemoveFn g_testAdd = nullptr;  // same shape: (id, amount)
 
 bool g_available = false;
 std::atomic<bool> g_busy{false};
+std::atomic<bool> g_hold{false};  // HoldGameCalls
 std::mutex g_mutex;
 std::deque<Result> g_results;
 
@@ -179,23 +182,32 @@ constexpr unsigned kGetItemLevelAuto = 0;  // level 0 = scale to the player (che
 constexpr unsigned kGetItemSourceLoot = 2; // where the item "came from"; 2 = loot (cheat table)
 
 // Gives this thread the engine state the game's inventory routines expect (as the Hash Item Remover and
-// the cheat table do for their injected threads). Called inside a __try.
-bool PrepareEngineThread() {
-    uint32_t tlsIndex = *reinterpret_cast<uint32_t*>(g_n.tlsIndex);
-    auto* tlsArray = reinterpret_cast<uintptr_t*>(__readgsqword(0x58));
-    uintptr_t block = tlsArray[tlsIndex];
-    // Kept allocated on purpose (4 KB per call): the engine may still point at it.
-    auto* scratch = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (!scratch || !Valid(block)) return false;
-    *reinterpret_cast<uintptr_t*>(block + kTlsScratchSlot) = reinterpret_cast<uintptr_t>(scratch);
-    *reinterpret_cast<int32_t*>(scratch + kTlsScratchMarker) = -1;
-    reinterpret_cast<void (*)(unsigned, unsigned, unsigned)>(g_n.fnThreadInit)(0x4000, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    return true;
+// the cheat table do for their injected threads). Only the one game-call worker thread runs this: the engine
+// is told about it once, and each call gets the scratch block set up as on a fresh thread.
+uint8_t* g_scratch = nullptr;   // the worker's scratch block (never freed: the engine may point at it)
+bool g_workerPrepared = false;  // the engine knows the worker thread
+int PrepareEngineThread() {
+    __try {
+        uint32_t tlsIndex = *reinterpret_cast<uint32_t*>(g_n.tlsIndex);
+        auto* tlsArray = reinterpret_cast<uintptr_t*>(__readgsqword(0x58));
+        uintptr_t block = tlsArray[tlsIndex];
+        if (!Valid(block)) return 0;
+        if (!g_scratch) g_scratch = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!g_scratch) return 0;
+        *reinterpret_cast<uintptr_t*>(block + kTlsScratchSlot) = reinterpret_cast<uintptr_t>(g_scratch);
+        *reinterpret_cast<int32_t*>(g_scratch + kTlsScratchMarker) = -1;
+        if (!g_workerPrepared) {
+            reinterpret_cast<void (*)(unsigned, unsigned, unsigned)>(g_n.fnThreadInit)(0x4000, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            g_workerPrepared = true;
+        }
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
 int AddRaw(unsigned long long id, int amount, bool popup) {
     __try {
-        if (!PrepareEngineThread()) return -1;
         using GetItemFn = uintptr_t (*)(unsigned long long, unsigned, unsigned, uintptr_t, unsigned);
         reinterpret_cast<GetItemFn>(g_n.fnGetItem)(id, static_cast<unsigned>(amount), kGetItemLevelAuto, popup ? 1 : 0, kGetItemSourceLoot);
         return 1;
@@ -204,11 +216,9 @@ int AddRaw(unsigned long long id, int amount, bool popup) {
     }
 }
 
-// Runs on its own short-lived thread, like the Hash Item Remover's injected code:
-// give the thread the engine state the remove routine expects, then call it.
+// Runs on the game-call worker thread (prepared by PrepareEngineThread first).
 int RemoveRaw(uintptr_t slot, int amount) {
     __try {
-        if (!PrepareEngineThread()) return -1;
         uintptr_t mgr = *reinterpret_cast<uintptr_t*>(g_n.managerGlobal);
         if (!Valid(mgr)) return -1;
         auto remove = reinterpret_cast<bool (*)(uintptr_t, uintptr_t, int, uintptr_t, int, int, int, int, int)>(g_n.fnRemove);
@@ -218,10 +228,28 @@ int RemoveRaw(uintptr_t slot, int amount) {
     }
 }
 
-DWORD WINAPI RemoveThread(LPVOID p) {
-    auto* job = static_cast<RemoveJob*>(p);
-    job->result = job->addId ? AddRaw(job->addId, job->amount, job->popup) : RemoveRaw(job->slot, job->amount);
-    return 0;
+// Every add/remove runs on ONE long-lived worker thread. Until 0.3.0 each call had its own short-lived thread,
+// told to the engine every time; eating 4 times in 1.5 s (2026-12-04) crashed the game in an unrelated game
+// thread (READ at -1), likely the engine still pointing into a finished thread's state. Calls are also spaced out.
+constexpr DWORD kMinGapMs = 500;      // at least this long between two game calls
+HANDLE g_workReady = nullptr;         // auto-reset: g_work holds a job
+HANDLE g_workDone = nullptr;          // manual-reset: g_work is finished
+RemoveJob* volatile g_work = nullptr;
+std::atomic<bool> g_workerBusy{false};
+
+DWORD WINAPI GameCallWorker(LPVOID) {
+    ULONGLONG last = 0;
+    for (;;) {
+        WaitForSingleObject(g_workReady, INFINITE);
+        RemoveJob* job = g_work;
+        const ULONGLONG since = GetTickCount64() - last;
+        if (last && since < kMinGapMs) Sleep(static_cast<DWORD>(kMinGapMs - since));
+        if (!PrepareEngineThread()) job->result = -1;
+        else job->result = job->addId ? AddRaw(job->addId, job->amount, job->popup) : RemoveRaw(job->slot, job->amount);
+        last = GetTickCount64();
+        g_workerBusy = false;
+        SetEvent(g_workDone);
+    }
 }
 
 // ---- Backends -----------------------------------------------------------------------
@@ -229,7 +257,23 @@ DWORD WINAPI RemoveThread(LPVOID p) {
 Slot g_slots[kMaxSlots];  // used only by the one job thread at a time
 
 // Returns the number of live slots in g_slots, or -1 with `err` set.
-int Snapshot(std::string& err) {
+int CountOf(unsigned long long id, int n);
+std::atomic<unsigned long long> g_watchId{0};
+std::atomic<int> g_watchCount{-1};
+std::atomic<ULONGLONG> g_watchTick{0};
+
+// After every successful bag read: remember how many of the watched item it held.
+int Watched(int n) {
+    if (n >= 0 && g_watchId) {
+        g_watchCount = CountOf(g_watchId, n);
+        g_watchTick = GetTickCount64();
+    }
+    return n;
+}
+
+int SnapshotUnwatched(std::string& err);
+int Snapshot(std::string& err) { return Watched(SnapshotUnwatched(err)); }
+int SnapshotUnwatched(std::string& err) {
     if (g_testSnapshot) {
         unsigned long long ids[256];
         int counts[256];
@@ -274,14 +318,37 @@ bool AddAmount(unsigned long long id, int amount, bool popup, std::string& err) 
 }
 
 bool RunNative(RemoveJob* job, std::string& err) {
-    HANDLE t = CreateThread(nullptr, 0, RemoveThread, job, 0, nullptr);
-    if (!t) {
+    // A hold that began after this job read the bag: its slot address may be stale by the time the hold ends.
+    if (g_hold) {
         delete job;
-        err = "could not start the game-call thread";
+        err = "the game is loading (try again in a moment)";
         return false;
     }
-    DWORD w = WaitForSingleObject(t, kRemoveTimeoutMs);
-    CloseHandle(t);
+    // Called from one job thread at a time (g_busy), so starting the worker here needs no lock.
+    static bool started = false;
+    if (!started) {
+        g_workReady = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_workDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE t = g_workReady && g_workDone ? CreateThread(nullptr, 0, GameCallWorker, nullptr, 0, nullptr) : nullptr;
+        if (!t) {
+            delete job;
+            err = "could not start the game-call thread";
+            return false;
+        }
+        CloseHandle(t);
+        started = true;
+        LOG("inventory: game calls run on one helper thread, at least %lu ms apart", kMinGapMs);
+    }
+    if (g_workerBusy) {  // a call that timed out earlier is still running
+        delete job;
+        err = "the game's inventory routine is still busy";
+        return false;
+    }
+    g_workerBusy = true;
+    ResetEvent(g_workDone);
+    g_work = job;
+    SetEvent(g_workReady);
+    DWORD w = WaitForSingleObject(g_workDone, kRemoveTimeoutMs);
     if (w != WAIT_OBJECT_0) {
         // The thread may still finish later and write to `job`, so it is deliberately not freed.
         err = "the game's inventory routine did not finish in time";
@@ -430,8 +497,33 @@ Result Add(const Job& job) {
     return r;
 }
 
+// A job that changes the bag waits here while the game calls are held (before it reads the bag, so the slot it
+// picks is current). False = the hold lasted too long.
+bool WaitForHold() {
+    if (!g_hold) return true;
+    const ULONGLONG start = GetTickCount64();
+    while (g_hold) {
+        if (GetTickCount64() - start > kHoldMaxWaitMs) {
+            LOG("inventory: a bag change waited %lu s for the game to settle and was dropped", kHoldMaxWaitMs / 1000);
+            return false;
+        }
+        Sleep(kHoldStepMs);
+    }
+    LOG("inventory: a bag change waited %.1f s for the game to settle", (GetTickCount64() - start) / 1000.0);
+    return true;
+}
+
 DWORD WINAPI JobThread(LPVOID p) {
     Job* job = static_cast<Job*>(p);
+    if (!job->countId && !WaitForHold()) {
+        Result r{Result::Failed, job->tag, 0, 0, {}};
+        r.amount = job->amount;
+        r.error = "the game was still loading";
+        delete job;
+        Post(r);
+        g_busy = false;
+        return 0;
+    }
     if (job->countId) {
         Result r{Result::Failed, job->tag, job->countId, 0, {}};
         std::string err;
@@ -566,6 +658,23 @@ bool Init() {
 bool Available() { return g_available; }
 uintptr_t ManagerGlobal() { return g_n.managerGlobal; }
 bool Busy() { return g_busy; }
+
+void HoldGameCalls(bool on) {
+    if (g_hold.exchange(on) != on) LOG("inventory: bag changes %s", on ? "held (the game is loading)" : "allowed again");
+}
+bool GameCallsHeld() { return g_hold; }
+
+void SetWatched(unsigned long long id) {
+    if (g_watchId.exchange(id) != id) ForgetWatched();
+}
+void ForgetWatched() {
+    g_watchCount = -1;
+    g_watchTick = 0;
+}
+int WatchedCount(ULONGLONG* when) {
+    if (when) *when = g_watchTick;
+    return g_watchCount;
+}
 
 bool StartRemove(const std::vector<unsigned long long>& wanted, int amount, int tag) {
     if (!g_available || wanted.empty() || amount < 1) return false;

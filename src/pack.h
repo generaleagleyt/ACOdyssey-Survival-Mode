@@ -19,6 +19,9 @@ struct Entry {
 // `slots` = how many items fit (the waterskin doesn't count); `sips` = a full waterskin.
 void Configure(int slots, bool waterSkin, int sips);
 void Reset();  // empty pack, full waterskin (a new save)
+// The same limits changed while playing (settings menu): the pack keeps what it holds; sips above a smaller
+// waterskin are cut to its size.
+void SetLimits(int slots, bool waterSkin, int sips);
 
 // Rows in display order: the waterskin first (if on), then items in the order they were packed.
 std::vector<Entry> Rows();

@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace sigscan {
@@ -96,5 +97,28 @@ std::vector<uintptr_t> FindAll(const char* pattern) {
     std::vector<uintptr_t> all;
     Scan(pattern, nullptr, &all);
     return all;
+}
+
+uintptr_t FindFunction(const char* pattern, int* count, bool* hooked) {
+    int n = 0;
+    uintptr_t at = Scan(pattern, &n, nullptr);
+    if (hooked) *hooked = false;
+    if (n == 0) {
+        // Skip the pattern's first 5 byte tokens and put the jump in their place.
+        const char* rest = pattern;
+        int tokens = 0;
+        while (*rest && tokens < 5) {
+            while (*rest == ' ') ++rest;
+            while (*rest && *rest != ' ') ++rest;
+            ++tokens;
+        }
+        if (tokens == 5) {
+            const std::string again = std::string("E9 ?? ?? ?? ??") + rest;
+            at = Scan(again.c_str(), &n, nullptr);
+            if (hooked) *hooked = n > 0;
+        }
+    }
+    if (count) *count = n;
+    return at;
 }
 }  // namespace sigscan

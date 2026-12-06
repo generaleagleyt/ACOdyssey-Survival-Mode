@@ -2,8 +2,9 @@
 build/
 dist/
 
-# Downloaded libraries (scripts/fetch-deps.ps1 gets them)
+# Downloaded libraries (scripts/fetch-deps.ps1 gets them into the kit copy; external/ is the old place)
 external/
+kit/external/
 
 # Local only: research tools, game data, developer notes
 tools/

@@ -17,8 +17,8 @@ struct Vec3 {
     float x, y, z;
 };
 
-// Finds the player-data pointer (from the inventory fingerprint) and hooks the max-health routine
-// (observe only). False = nothing found; the rest of the mod works without it.
+// Finds the player-data pointer (from the inventory fingerprint: call inventory::Init() first) and hooks the
+// max-health routine (observe only). False = nothing found; the rest of the mod works without it.
 bool Init();
 
 // The player's character, or 0 (title screen, loading, not found).
@@ -26,6 +26,8 @@ uintptr_t Character();
 
 // The character's world position in metres. False = not known right now.
 bool Position(Vec3& out);
+// True once Position has worked this session (so a false from it means "not now", not "never").
+bool PositionEverFound();
 
 // The player's health as the game last computed it: base health and maximum health.
 // False until the game has recomputed the player's stats once (equipment change, level up, load...).

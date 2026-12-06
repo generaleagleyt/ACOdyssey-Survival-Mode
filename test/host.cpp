@@ -14,11 +14,21 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include <Xinput.h>
+
+#define MODMENU_NO_HELPERS
+#include "../include/ModMenuAPI.h"
+#if __has_include("../../ACO Mod Kit/src/camrecords_data.h")
+#include "../../ACO Mod Kit/src/camrecords_data.h"  // the "cameramod" scenario plants a camera mod's numbers
+#define HAVE_CAMERA_RECORDS 1
+#endif
 
 // ---- Stand-in bag and keyboard, found by the plugin through these exports ----
 struct FakeItem {
@@ -31,8 +41,9 @@ static FakeItem g_bag[] = {
     {0x000001836BED92C0ull, 1},    // Honey Bottle
     {0x000001836BED9278ull, 1},    // Rotten Meat
     {0x0000001BFDB9F655ull, 500},  // Drachmae (not food; the shop pays with it)
-    {0x000001506FB5C135ull, 10},   // Soft Leather (hunting: more of it arrives at 14 s in "health")
+    {0x000001506FB5C135ull, 10},   // Soft Leather (hunting: more of it arrives at 16 s in "health")
     {0x000001836BEE04C4ull, 0},    // Animal Meat (the hunting meat goes here)
+    {0x00000167ACE055A9ull, 1},    // Torch ("torch" scenario)
 };
 static volatile int g_keyHeld = 0;
 extern "C" __declspec(dllexport) int SurvivalTest_InventorySnapshot(unsigned long long* ids, int* counts, int max) {
@@ -62,6 +73,25 @@ extern "C" __declspec(dllexport) int SurvivalTest_InventoryAdd(unsigned long lon
     return 0;  // the stand-in bag only holds the items listed above
 }
 extern "C" __declspec(dllexport) int SurvivalTest_KeyDown(int vk) { return g_keyHeld == vk; }
+// The stand-in camera data class (Third Person Camera Editor): its objects start with this address, like the game's vtable.
+static const unsigned char g_fakeCameraVtable[64] = {1};
+extern "C" __declspec(dllexport) uintptr_t SurvivalTest_CameraVtable() { return reinterpret_cast<uintptr_t>(g_fakeCameraVtable); }
+// The game's settings object (Third Person Camera Editor's field of view): FOVScale float at +0x344 (the game's slider, 1.15 here),
+// AutoFOV byte at +0x396 (as the game's ini loader writes them, reference 6b).
+alignas(16) static unsigned char g_fakeGameSettings[0x400] = {};
+constexpr size_t kFakeFovScale = 0x344, kFakeAutoFov = 0x396;
+extern "C" __declspec(dllexport) void* SurvivalTest_GameSettings() { return g_fakeGameSettings; }
+static float FakeFovScale() { float f; memcpy(&f, g_fakeGameSettings + kFakeFovScale, 4); return f; }
+static void SetFakeFovScale(float f) { memcpy(g_fakeGameSettings + kFakeFovScale, &f, 4); }
+// SURVIVAL_TEST_VTABLE_HOOK=1: the overlay hooks Present through the swap chain's method table (its fallback when
+// another program has patched Present so that MinHook can't hook it in place).
+extern "C" __declspec(dllexport) int SurvivalTest_OverlayVtableOnly() {
+    wchar_t v[8] = {};
+    return GetEnvironmentVariableW(L"SURVIVAL_TEST_VTABLE_HOOK", v, 8) && v[0] == L'1';
+}
+// The stand-in gamepad (button bits as in include/PadButtons.h), seen through XInput slot 0.
+static volatile unsigned g_padHeld = 0;
+extern "C" __declspec(dllexport) unsigned SurvivalTest_PadButtons() { return g_padHeld; }
 
 // ---- Stand-in player: player data -> handle at +0x1A50 -> character holding a local matrix (near 0,0)
 // and a world matrix. The plugin must pick the world one and log the fast-travel distance.
@@ -77,6 +107,7 @@ static FakeHandle g_playerHandle = {g_character, 0x80000000u, 0};
 static uintptr_t g_playerData = 0;  // stands in for the pointer at exe+0x5B01C48 (0 = no game loaded)
 extern "C" __declspec(dllexport) uintptr_t* SurvivalTest_PlayerData() { return &g_playerData; }
 extern "C" __declspec(dllexport) int SurvivalTest_PlayerLevel() { return 9; }  // like the tester's character
+static bool g_walkFrozen = false;  // the stand-in world ignores W (as the game does on a loading screen)
 static void SetMatrix(size_t off, float x, float y, float z) {
     float m[16] = {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, x, y, z, 1};  // turned 90 degrees, at x,y,z
     memcpy(g_character + off, m, sizeof m);
@@ -177,6 +208,7 @@ STANDIN_CTOR(SurvivalTest_TeleportDoneCtor, 92)
 STANDIN_CTOR(SurvivalTest_PlayerSpawnCtor, 96)
 STANDIN_CTOR(SurvivalTest_LoadIconShownCtor, 100)
 STANDIN_CTOR(SurvivalTest_LoadIconBlockedCtor, 104)
+STANDIN_CTOR(SurvivalTest_WorldTransitionEndCtor, 108)
 // Stand-in copies of the two damage spots the plugin changes (effects.cpp), placed in an
 // executable section so its code search finds them like in the game.
 #pragma section(".survt", read, execute)
@@ -235,12 +267,106 @@ static volatile MedCtor g_shopEnter = &SurvivalTest_ShopEnterCtor;
 static volatile MedCtor g_shopExit = &SurvivalTest_ShopExitCtor;
 static volatile MedCtor g_loadStart = &SurvivalTest_LoadStartCtor;
 static volatile MedCtor g_loadEnd = &SurvivalTest_LoadEndCtor;
+static volatile MedCtor g_controlsBack = &SurvivalTest_WorldTransitionEndCtor;
 static volatile MedCtor g_toTitle = &SurvivalTest_ReturnToTitleCtor;
 static volatile MedCtor g_death = &SurvivalTest_PlayerDeathCtor;
 static volatile MedCtor g_desync = &SurvivalTest_DesyncCtor;
 static volatile MedCtor g_medStart = &SurvivalTest_MeditationStartCtor;  // called through a pointer, like the game
 static volatile MedCtor g_medEnd = &SurvivalTest_MeditationEndCtor;
 static unsigned char g_eventObj[256];  // stand-in event objects write up to offset 76
+
+// The game's "is fast travel locked?" check (the plugin hooks it): never locked here.
+extern "C" __declspec(dllexport) __declspec(noinline) bool SurvivalTest_IsFastTravelLocked(void* manager) {
+    return manager == nullptr;  // (never null in practice; keeps the function from being folded)
+}
+using LockedFn = bool (*)(void*);
+static volatile LockedFn g_isLocked = &SurvivalTest_IsFastTravelLocked;
+
+// ---- Stand-in torches ("torch" scenario): the player's T, and a torch object's let-go / picked-up / deleted.
+// The plugin hooks these like the game's ToggleTorch and TorchComponent methods (see src/torches.h).
+static int g_torchInHand = 0;  // the stand-in "torch object" the player holds (0 = none)
+extern "C" __declspec(dllexport) __declspec(noinline) uint64_t SurvivalTest_TorchToggle(uintptr_t self, uintptr_t comp, uint64_t takeOut) {
+    if (self == 1 && comp == 1) return 2;  // never: keeps the body distinct
+    if (takeOut & 0xFF) g_torchInHand = 1;
+    return 1;
+}
+extern "C" __declspec(dllexport) __declspec(noinline) void SurvivalTest_TorchLetGo(uintptr_t torch, uintptr_t character) {
+    g_torchInHand = static_cast<int>(torch == character);  // (never true)
+}
+extern "C" __declspec(dllexport) __declspec(noinline) void SurvivalTest_TorchPickedUp(uintptr_t torch, uintptr_t character) {
+    g_torchInHand = static_cast<int>(torch != character);
+}
+extern "C" __declspec(dllexport) __declspec(noinline) void SurvivalTest_TorchDeleted(uintptr_t torch) {
+    if (torch == 1) g_torchInHand = 3;  // never
+}
+using ToggleFn = uint64_t (*)(uintptr_t, uintptr_t, uint64_t);
+using LetGoFn = void (*)(uintptr_t, uintptr_t);
+using DeletedFn = void (*)(uintptr_t);
+static volatile ToggleFn g_toggle = &SurvivalTest_TorchToggle;  // called through pointers, like the game
+static volatile LetGoFn g_letGo = &SurvivalTest_TorchLetGo;
+static volatile LetGoFn g_pickedUp = &SurvivalTest_TorchPickedUp;
+static volatile DeletedFn g_deleted = &SurvivalTest_TorchDeleted;
+static int TorchCount() {
+    for (const FakeItem& it : g_bag)
+        if (it.id == 0x00000167ACE055A9ull) return it.count;
+    return -1;
+}
+// "menu" scenario: which settings-menu page to show (0 = leave it to the menu).
+static int g_menuPage = 0;
+constexpr int kMenuPages = 12;  // pictures taken: Survival Mode's 11 pages and the Mod Menu's own
+extern "C" __declspec(dllexport) int SurvivalTest_MenuPage() { return g_menuPage; }
+// "menu" scenario, the menu open during play: 1 = the editing view, 2 = the full view, 0 = leave it to the menu.
+static int g_menuView = 0;
+extern "C" __declspec(dllexport) int SurvivalTest_MenuView() { return g_menuView; }
+
+// ---- Stand-in raw input: the "game" reads keyboard and mouse events through GetRawInputData like ACO; the plugins'
+// hooks (the kit's input module) ask here for the event behind this fake handle, then edit it as they would the game's.
+static const HRAWINPUT kFakeRawHandle = reinterpret_cast<HRAWINPUT>(static_cast<uintptr_t>(0x7E570001));
+static RAWINPUT g_fakeRaw;
+extern "C" __declspec(dllexport) UINT SurvivalTest_RawInput(HRAWINPUT h, void* data, UINT size) {
+    if (h != kFakeRawHandle || !data || size < sizeof(RAWINPUT)) return 0;
+    std::memcpy(data, &g_fakeRaw, sizeof(RAWINPUT));
+    return sizeof(RAWINPUT);
+}
+// The game reads one raw event; returns what it got after every plugin's hook (dwType 99 = nothing came back).
+static RAWINPUT GameReadsRaw(const RAWINPUT& in) {
+    g_fakeRaw = in;
+    RAWINPUT out{};
+    UINT size = sizeof out;
+    if (GetRawInputData(kFakeRawHandle, RID_INPUT, &out, &size, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) out.header.dwType = 99;
+    return out;
+}
+static RAWINPUT RawMouse(long dx, long dy) {
+    RAWINPUT r{};
+    r.header.dwType = RIM_TYPEMOUSE;
+    r.header.dwSize = sizeof r;
+    r.data.mouse.usFlags = MOUSE_MOVE_RELATIVE;
+    r.data.mouse.lLastX = dx;
+    r.data.mouse.lLastY = dy;
+    return r;
+}
+static RAWINPUT RawWheel(short delta) {
+    RAWINPUT r{};
+    r.header.dwType = RIM_TYPEMOUSE;
+    r.header.dwSize = sizeof r;
+    r.data.mouse.usButtonFlags = RI_MOUSE_WHEEL;
+    r.data.mouse.usButtonData = static_cast<USHORT>(delta);
+    return r;
+}
+static RAWINPUT RawKey(USHORT vk, bool up) {
+    RAWINPUT r{};
+    r.header.dwType = RIM_TYPEKEYBOARD;
+    r.header.dwSize = sizeof r;
+    r.data.keyboard.VKey = vk;
+    r.data.keyboard.Flags = up ? RI_KEY_BREAK : RI_KEY_MAKE;
+    r.data.keyboard.Message = up ? WM_KEYUP : WM_KEYDOWN;
+    return r;
+}
+static bool SeesPress(const RAWINPUT& r) { return r.header.dwType == RIM_TYPEKEYBOARD && !(r.data.keyboard.Flags & RI_KEY_BREAK); }
+static unsigned GamePad() {  // the buttons the game sees on pad 0 (0xFFFF = not connected)
+    XINPUT_STATE xs{};
+    return XInputGetState(0, &xs) == ERROR_SUCCESS ? xs.Gamepad.wButtons : 0xFFFFu;
+}
 
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) PostQuitMessage(0);
@@ -350,6 +476,52 @@ int wmain(int argc, wchar_t** argv) {
     // "pictures": HUD bars at 4 s (_bars.bmp), then a shop with our tiles at 6 s (_shop.bmp). Run twice with
     // SURVIVAL_TEST_BG=black and =white; scripts/make-pictures.py turns the pair into transparent PNGs.
     const bool pictures = argc > 4 && std::wstring(argv[4]) == L"pictures";
+    // "menu": the Esc menu opens at 4 s (_esc.bmp: the MODS button), End opens the settings menu at 5.5 s, then a
+    // picture of each page (_menu<N>.bmp); the fast-travel check is asked before and after.
+    // Then the menu during play: End closes it at 15.4 s, the Esc menu goes and control is back (16 s); the game
+    // reads a mouse move (must see it), End at 16.8 s opens the menu in play (_play.bmp: the full window, a pointer in
+    // the middle); 17.4-17.9 s the mouse moves 160, 80, W is held and pad A is held: the game must see no movement, no
+    // W press and an idle pad (_pointer.bmp: the pointer moved right and down); at 18.05 s the pointer goes onto
+    // "Pointer speed during play" and double-clicks it, then presses Num 2 (_type.bmp at 18.8 s: the typing box is open
+    // and shows "2", typed by the menu from the keyboard state as no Windows message comes) and Esc at 18.9 s (cancels
+    // the typing, the menu stays open); the editing view of Survival Mode's Foods page at 19.2 s (_edit.bmp: a low
+    // see-through window at the bottom, one page, the page buttons above it, no page list); one wheel notch down at
+    // 20.0 s (_wheel.bmp: one row further down); a click on the "Effects" page button at 20.4 s (_tab.bmp: that page);
+    // End at 20.8 s closes it: W, still held, must stay hidden until let go,
+    // then a new W press, mouse movement and pad A reach the game again. Run about 23 s.
+    const bool menuTest = argc > 4 && std::wstring(argv[4]) == L"menu";
+    // "pad": gamepad combos (hold RS, press DpadLeft = eat, DpadRight = drink); prints what the game sees through XInput.
+    const bool padTest = argc > 4 && std::wstring(argv[4]) == L"pad";
+    // "torch": [Torches] (put [Saves] PerSave=0 in the ini): 1 Torch in the bag. T at 4 s (works), thrown at 5 s
+    // (-1: bag 0), T at 7 s (refused), the thrown torch picked up at 9 s (+1), put away at 11 s (deleted 30 ms later:
+    // bag stays 1), T at 13 s (works), a torch let go by someone else at 14 s (ignored). Run about 18 s.
+    const bool torchTest = argc > 4 && std::wstring(argv[4]) == L"torch";
+    // "research": ACOResearch.asi next to Survival.asi. A loading screen at 4 s (both plugins have hooked by then),
+    // control back at 5 s, F11 (mark) at 6 s, the Esc page at 7 s (closed 7.5 s), meditation 8-8.5 s, F10 (snapshot)
+    // at 9 s, F11 again at 20.5 s (the value trace starts 15 s after the loading screen). Run about 23 s.
+    const bool researchTest = argc > 4 && std::wstring(argv[4]) == L"research";
+    // "camera": ACOResearch.asi with ACOResearch-Camera.txt. Three camera offset arrays from the list are put in
+    // memory (packed after a fake vtable, padded to 16 bytes, and as raw file data); F7 at 4 s must scale the packed
+    // and file ones by [Camera] Scale and leave the padded one (a "plain" array: (0, -4, -0.5) x12) alone, F7 at 7 s
+    // must put them back. Prints them at 3, 6 and 9 s. Run about 10 s.
+    const bool cameraTest = argc > 4 && std::wstring(argv[4]) == L"camera";
+    // "cameramod": ThirdPersonCameraEditor.asi (+ the Mod Menu with Third Person Camera Editor.ini), [General] Preset=1. Camera data objects are put in
+    // memory at 1 s: A (plain numbers), the 16 objects of Ascension's ACD_Ground record in file order (B = #12, the
+    // running camera, whose numbers Ascension also uses in Assassin#16: only its place tells its vanilla numbers), and
+    // two that must never be touched: C (A's numbers without the class) and D (the class but another header). F9 at
+    // 4 s = "Vanilla" (A the same, B ACD_Ground#12's vanilla numbers (0, -4, 0.8)), F9 at 7 s = "Close" (picture _name.bmp at 7.4 s), at 9 s the Close line is changed
+    // like the Mod Menu does, at 10.5 s A is replaced by A2 (A's first numbers) and a loading screen ends: A2 must be
+    // changed ~1.5 s later. Esc page at 13.7 s, End at 14 s opens the menu (_menu.bmp at 15 s), F9 at 15.3 s must do
+    // nothing (menu open), End at 16 s closes it. With ACO Research: object B is read every frame, and F8 at 17.2 s
+    // (camera in use) must list B as the one object read.
+    // Per situation: Ascension's Swim record (5 objects) and WalkIdle (W) are planted too, and the test ini has
+    // [Sneaking] Close=0, 0, 0.2 and [Swimming] Close=0.25, -0.35, 0 (no [Walking]: the plugin adds its default,
+    // Close "like running"). At 8.5 s (Close) and 10 s (Close=0.5, 0, 0 + [Walking] Close=0.1, 0, 0 without "like
+    // running", as the Mod Menu writes them at 9 s) the host checks B, S (sneaking, ACD_Ground#11), W and Swim#0
+    // against the vanilla numbers and prints "per situation ... OK" or "... FAIL". Pages 2 and 3 of the menu (On
+    // foot, Water & riding) are pictured as _menu2.bmp and _menu3.bmp.
+    // Prints the objects at 3, 6.5, 8.5, 10, 13.5 and 17 s. Run about 20 s.
+    const bool cameraModTest = argc > 4 && std::wstring(argv[4]) == L"cameramod";
     wchar_t env[64] = {};
     if (GetEnvironmentVariableW(L"SURVIVAL_TEST_SIZE", env, 64)) swscanf_s(env, L"%dx%d", &W, &H);
     float bg[4] = {0.35f, 0.22f, 0.15f, 1.0f};
@@ -403,6 +575,14 @@ int wmain(int argc, wchar_t** argv) {
     ID3D11RenderTargetView* rtv = nullptr;
     dev->CreateRenderTargetView(back, nullptr, &rtv);
 
+    // ACO Research and the ACO Mod Menu, when they are next to Survival.asi (in the game they load first too: plugins
+    // load by name).
+    if (GetFileAttributesW((dir + L"\\ACOResearch.asi").c_str()) != INVALID_FILE_ATTRIBUTES && !LoadLibraryW((dir + L"\\ACOResearch.asi").c_str()))
+        fwprintf(stderr, L"ACOResearch.asi: LoadLibrary failed (%lu)\n", GetLastError());
+    if (GetFileAttributesW((dir + L"\\ModMenu.asi").c_str()) != INVALID_FILE_ATTRIBUTES && !LoadLibraryW((dir + L"\\ModMenu.asi").c_str()))
+        fwprintf(stderr, L"ModMenu.asi: LoadLibrary failed (%lu)\n", GetLastError());
+    if (GetFileAttributesW((dir + L"\\ThirdPersonCameraEditor.asi").c_str()) != INVALID_FILE_ATTRIBUTES && !LoadLibraryW((dir + L"\\ThirdPersonCameraEditor.asi").c_str()))
+        fwprintf(stderr, L"ThirdPersonCameraEditor.asi: LoadLibrary failed (%lu)\n", GetLastError());
     if (!LoadLibraryW((dir + L"\\Survival.asi").c_str())) {
         fwprintf(stderr, L"LoadLibrary failed (%lu)\n", GetLastError());
         return 1;
@@ -419,12 +599,438 @@ int wmain(int argc, wchar_t** argv) {
         swap->Present(1, 0);
         const double t = (GetTickCount64() - start) / 1000.0;
         FakeRegen(t);
+        {   // W walks the stand-in character forward at 5 m/s, unless the world is frozen (a loading screen)
+            static double lastT = 0;
+            if (g_keyHeld == 'W' && g_character && !g_walkFrozen) {
+                float x = 0;
+                memcpy(&x, g_character + 0x90 + 48, 4);
+                x += static_cast<float>(5.0 * (t - lastT));
+                memcpy(g_character + 0x90 + 48, &x, 4);
+            }
+            lastT = t;
+        }
         if (pictures) {
             static int pstep = 0;
             if (!g_playerData && t > 1.0) SetupFakePlayer();
             if (pstep == 0 && t > 4.0) { Capture(base + L"_bars.bmp"); ++pstep; }
             else if (pstep == 1 && t > 4.5) { g_shopEnter(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
             else if (pstep == 2 && t > 6.0) { Capture(base + L"_shop.bmp"); ++pstep; }
+        }
+        if (menuTest) {
+            static int mstep = 0;
+            static unsigned char dummyManager[16];
+            if (!g_playerData && t > 1.0) SetupFakePlayer();
+            static int tstep = 0;  // first the title screen: an Esc-type page before any save loads (no MODS button); after both plugins hooked (~t=3.1)
+            if (tstep == 0 && t > 3.2) { g_pausePage(reinterpret_cast<uintptr_t>(g_eventObj)); ++tstep; }
+            else if (tstep == 1 && t > 3.6) { Capture(base + L"_title.bmp"); g_pausePageGone(reinterpret_cast<uintptr_t>(g_eventObj)); ++tstep; }
+            else if (tstep == 2 && t > 3.8) { g_loadStart(reinterpret_cast<uintptr_t>(g_eventObj)); ++tstep; }  // a save loads
+            if (tstep < 3) {
+            } else if (mstep == 0 && t > 3.0) {
+                fwprintf(stdout, L"[host] fast travel locked? %d\n", g_isLocked(dummyManager) ? 1 : 0);
+                fflush(stdout);
+                ++mstep;
+            } else if (mstep == 1 && t > 4.0) { g_pausePage(reinterpret_cast<uintptr_t>(g_eventObj)); ++mstep; }
+            else if (mstep == 2 && t > 5.0) { Capture(base + L"_esc.bmp"); ++mstep; }
+            else if (mstep == 3 && t > 6.2 && t < 6.5) {  // just opened: every mod folded, nothing picked yet
+                static bool shot = false;
+                if (!shot) Capture(base + L"_folded.bmp"), shot = true;
+            }
+            else if (mstep >= 3 && mstep < 3 + kMenuPages && t > 6.5 + (mstep - 3) * 0.6) {
+                g_menuPage = mstep - 2;
+                if (t > 6.5 + (mstep - 3) * 0.6 + 0.4) {
+                    wchar_t n[16];
+                    swprintf_s(n, L"_menu%d.bmp", g_menuPage);
+                    Capture(base + n);
+                    ++mstep;
+                }
+            } else if (mstep == 3 + kMenuPages) {
+                fwprintf(stdout, L"[host] fast travel locked? %d\n", g_isLocked(dummyManager) ? 1 : 0);
+                // What the Mod Menu does after a change: write the ini, then tell the plugin.
+                WritePrivateProfileStringW(L"Travel", L"AllowFastTravel", L"0", (dir + L"\\Survival.ini").c_str());
+                using ChangedFn = void (*)(const char*, const char*);
+                if (auto changed = reinterpret_cast<ChangedFn>(GetProcAddress(GetModuleHandleW(L"Survival.asi"), "ModMenu_SettingChanged")))
+                    changed("Travel", "AllowFastTravel");
+                // The default table lines Survival hands to the Mod Menu (for "Restore defaults" on the Foods page).
+                using DescribeFn = int (*)(const ModMenuSetting**);
+                if (auto describe = reinterpret_cast<DescribeFn>(GetProcAddress(GetModuleHandleW(L"Survival.asi"), "ModMenu_GetSettings"))) {
+                    const ModMenuSetting* list = nullptr;
+                    const int n = describe(&list);
+                    int rows = 0;
+                    for (int i = 0; i < n; ++i) {
+                        if (list[i].type != MODMENU_ROW) continue;
+                        ++rows;
+                        if (!_stricmp(list[i].key, "Animal Meat") || !_stricmp(list[i].key, "Raw Meat") || !_stricmp(list[i].key, "Rotten Meat"))
+                            fwprintf(stdout, L"[host] default line [%hs] %hs=%hs\n", list[i].section, list[i].key, list[i].defaultValue);
+                    }
+                    fwprintf(stdout, L"[host] %d setting(s), %d default table line(s)\n", n - rows, rows);
+                }
+                fflush(stdout);
+                ++mstep;
+            } else if (mstep == 4 + kMenuPages && t > 6.5 + kMenuPages * 0.6 + 1.0) {
+                fwprintf(stdout, L"[host] after AllowFastTravel=0 from the Mod Menu: fast travel locked? %d\n", g_isLocked(dummyManager) ? 1 : 0);
+                WritePrivateProfileStringW(L"Travel", L"AllowFastTravel", L"1", (dir + L"\\Survival.ini").c_str());
+                fflush(stdout);
+                ++mstep;
+            }
+            // The menu during play (see the scenario's comment above).
+            static int pstep = 0;
+            static long sentX = 0, sentY = 0, seenX = 0, seenY = 0;
+            static int wSeen = 0;
+            static unsigned padSeen = 0;
+            const bool afterPages = mstep >= 5 + kMenuPages;
+            auto say = [](const wchar_t* fmt, auto... a) { fwprintf(stdout, fmt, a...); fflush(stdout); };
+            if (!afterPages) {
+            } else if (pstep == 0 && t > 15.9) { g_pausePageGone(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
+            else if (pstep == 1 && t > 16.0) { g_controlsBack(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
+            else if (pstep == 2 && t > 16.3) {
+                const RAWINPUT r = GameReadsRaw(RawMouse(30, 0));
+                say(L"[host] in play, menu closed: the game sees a mouse move of %ld (sent 30)\n", r.data.mouse.lLastX);
+                ++pstep;
+            } else if (pstep == 3 && t > 17.3) { Capture(base + L"_play.bmp"); ++pstep; }
+            else if (pstep == 4 && t > 17.4 && t < 17.9) {  // every frame: mouse, W held (repeats), pad A held
+                const long mx = sentX < 160 ? 4 : 0, my = mx / 2;
+                const RAWINPUT m = GameReadsRaw(RawMouse(mx, my));
+                sentX += mx, sentY += my, seenX += m.data.mouse.lLastX, seenY += m.data.mouse.lLastY;
+                wSeen += SeesPress(GameReadsRaw(RawKey('W', false)));
+                g_padHeld = 0x1000;  // A
+                padSeen |= GamePad();
+            } else if (pstep == 4 && t >= 17.9) {
+                say(L"[host] in play, menu open: the game saw mouse %ld,%ld (sent %ld,%ld), %d W press(es), pad 0x%04X (A held)\n",
+                    seenX, seenY, sentX, sentY, wSeen, padSeen);
+                g_padHeld = 0;
+                ++pstep;
+            } else if (pstep == 5 && t > 18.0) { Capture(base + L"_pointer.bmp"); ++pstep; }
+            else if (pstep == 6 && t > 18.05) { GameReadsRaw(RawMouse(125, -278)); ++pstep; }  // onto "Pointer speed during play"
+            else if (pstep == 7 && t > 18.8) { Capture(base + L"_type.bmp"); ++pstep; }
+            else if (pstep == 8 && t > 19.2) { g_menuView = 1; g_menuPage = 6; ++pstep; }  // Survival's Foods page (a long table)
+            else if (pstep == 9 && t > 19.3) { g_menuPage = 0; ++pstep; }
+            else if (pstep == 10 && t > 19.8) { Capture(base + L"_edit.bmp"); g_menuView = 0; ++pstep; }
+            else if (pstep == 11 && t > 19.85) { GameReadsRaw(RawMouse(-345, 574)); ++pstep; }  // onto the page
+            else if (pstep == 12 && t > 20.0) { GameReadsRaw(RawWheel(-WHEEL_DELTA)); ++pstep; }
+            else if (pstep == 13 && t > 20.3) { Capture(base + L"_wheel.bmp"); ++pstep; }
+            else if (pstep == 14 && t > 20.35) { GameReadsRaw(RawMouse(-314, -129)); ++pstep; }  // onto the "Effects" page button
+            else if (pstep == 15 && t > 20.6) { Capture(base + L"_tab.bmp"); ++pstep; }
+            else if (pstep == 16 && t > 21.2) {  // menu closed at 20.8 s; W still held since then
+                const bool held = SeesPress(GameReadsRaw(RawKey('W', false)));
+                say(L"[host] after closing: W still held from before %ls\n", held ? L"REACHES the game (FAIL)" : L"stays hidden (OK)");
+                ++pstep;
+            } else if (pstep == 17 && t > 21.4) { GameReadsRaw(RawKey('W', true)); ++pstep; }
+            else if (pstep == 18 && t > 21.6) {
+                const bool w = SeesPress(GameReadsRaw(RawKey('W', false)));
+                const RAWINPUT m = GameReadsRaw(RawMouse(30, 0));
+                g_padHeld = 0x1000;
+                const unsigned pad = GamePad();
+                g_padHeld = 0;
+                say(L"[host] after closing: a new W press %ls, mouse move %ld (sent 30), pad 0x%04X (A held)\n",
+                    w ? L"reaches the game (OK)" : L"is HIDDEN (FAIL)", m.data.mouse.lLastX, pad);
+                GameReadsRaw(RawKey('W', true));
+                ++pstep;
+            }
+            g_keyHeld = (t > 5.5 && t < 5.8) || (afterPages && ((t > 15.4 && t < 15.6) || (t > 16.8 && t < 17.0) || (t > 20.8 && t < 21.0)))
+                            ? VK_END
+                        : afterPages && ((t > 18.2 && t < 18.25) || (t > 18.35 && t < 18.4) || (t > 20.4 && t < 20.45)) ? VK_LBUTTON  // double-click, page button
+                        : afterPages && t > 18.5 && t < 18.55 ? VK_NUMPAD2   // typed into the box (no Windows message: the menu reads it)
+                        : afterPages && t > 18.9 && t < 18.95 ? VK_ESCAPE    // cancels the typing, not the menu
+                                                                                              : 0;
+        }
+        if (padTest) {
+            static int pstep = 0;
+            if (!g_playerData && t > 1.0) SetupFakePlayer();
+            // phases: {from, to, buttons held, what it checks}
+            struct Phase { double from, to; unsigned pad; const wchar_t* what; };
+            static const Phase kPhases[] = {
+                {4.0, 4.4, 0x0080, L"RS alone: the game sees RS"},
+                {4.4, 4.8, 0x0084, L"RS + DpadLeft: eat; the game sees only RS"},
+                {4.8, 5.2, 0x0004, L"RS let go, DpadLeft still held: still hidden"},
+                {5.2, 5.6, 0x0000, L"nothing held"},
+                {5.6, 6.0, 0x0004, L"DpadLeft alone: the game sees it, no eating"},
+                {6.0, 6.4, 0x0000, L"nothing held"},
+                {6.4, 6.8, 0x0088, L"RS + DpadRight: drink; the game sees only RS"},
+                {6.8, 7.2, 0x0000, L"nothing held"},
+                {7.6, 8.0, 0x0084, L"Esc menu open, RS + DpadLeft: no eating, the game sees both"},
+                {8.0, 8.4, 0x0000, L"nothing held"},
+            };
+            g_padHeld = 0;
+            for (const Phase& p : kPhases)
+                if (t >= p.from && t < p.to) g_padHeld = p.pad;
+            if (pstep == 0 && t > 7.3) { g_pausePage(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
+            else if (pstep == 1 && t > 8.5) { g_pausePageGone(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
+            // The game reads the pad every frame; report once in the middle of each phase.
+            XINPUT_STATE xs{};
+            const DWORD r = XInputGetState(0, &xs);
+            static int reported = -1;
+            for (int i = 0; i < static_cast<int>(sizeof kPhases / sizeof kPhases[0]); ++i)
+                if (i > reported && t > (kPhases[i].from + kPhases[i].to) / 2) {
+                    reported = i;
+                    fwprintf(stdout, L"[host] pad 0x%04X -> game sees 0x%04X%ls  (%ls)\n", kPhases[i].pad,
+                             r == ERROR_SUCCESS ? xs.Gamepad.wButtons : 0xFFFF, r == ERROR_SUCCESS ? L"" : L" (not connected)", kPhases[i].what);
+                    fflush(stdout);
+                }
+        }
+        if (torchTest) {
+            static int tstep = 0;
+            static double deleteAt = 0;
+            const uintptr_t me = reinterpret_cast<uintptr_t>(g_character);
+            const uintptr_t torch = 0x7000;  // the stand-in torch object
+            auto report = [&](const wchar_t* what, uint64_t r) {
+                fwprintf(stdout, L"[host] t=%.1f torch: %ls -> %llu; bag holds %d Torch\n", t, what, r, TorchCount());
+                fflush(stdout);
+            };
+            if (!g_playerData && t > 1.0) SetupFakePlayer();
+            if (tstep == 0 && t > 4.0) { report(L"T (bag 1: must work, 1)", g_toggle(5, 6, 1)); ++tstep; }
+            else if (tstep == 1 && t > 5.0) { g_letGo(torch, me); report(L"thrown", 0); ++tstep; }
+            else if (tstep == 2 && t > 7.0) { report(L"T (bag 0: must be refused, 0)", g_toggle(5, 6, 1)); ++tstep; }
+            else if (tstep == 3 && t > 7.5) { Capture(base + L"_refused.bmp"); ++tstep; }
+            else if (tstep == 4 && t > 9.0) { g_pickedUp(torch, me); report(L"picked up", 0); ++tstep; }
+            else if (tstep == 5 && t > 11.0) { g_letGo(torch, me); deleteAt = t + 0.03; report(L"put away", 0); ++tstep; }
+            else if (tstep == 6 && t > deleteAt) { g_deleted(torch); ++tstep; }
+            else if (tstep == 7 && t > 13.0) { report(L"T (bag 1: must work, 1)", g_toggle(5, 6, 1)); ++tstep; }
+            else if (tstep == 8 && t > 14.0) { g_letGo(0x8000, me + 8); report(L"an NPC let go of a torch", 0); ++tstep; }
+            else if (tstep == 9 && t > 16.5) { report(L"end", 0); ++tstep; }
+        }
+        if (cameraTest) {
+            static int cstep = 0;
+            static unsigned char* objs = nullptr;  // [0x200]: packed (vtable at +0), [0x200..]: padded, [0x400..]: file data
+            auto first = [](unsigned char* p, size_t stride) {
+                float v[3];
+                memcpy(v, p, 12);
+                float w[3];
+                memcpy(w, p + 11 * stride, 12);
+                return std::to_wstring(v[0]) + L" " + std::to_wstring(v[1]) + L" " + std::to_wstring(v[2]) + L" ... last " +
+                       std::to_wstring(w[0]) + L" " + std::to_wstring(w[1]) + L" " + std::to_wstring(w[2]);
+            };
+            auto report = [&](const wchar_t* when) {
+                fwprintf(stdout, L"[host] t=%.1f camera %ls: packed %ls | padded %ls | file %ls\n", t, when, first(objs + 8, 12).c_str(),
+                         first(objs + 0x200, 16).c_str(), first(objs + 0x408, 12).c_str());
+                fflush(stdout);
+            };
+            if (cstep == 0 && t > 1.0) {
+                // The list's 1st, 2nd and 3rd arrays with a non-zero "back" value.
+                std::vector<std::vector<unsigned char>> arrays;
+                FILE* f = _wfopen((dir + L"\\ACOResearch-Camera.txt").c_str(), L"r");
+                char line[1024];
+                while (f && arrays.size() < 3 && fgets(line, sizeof line, f)) {
+                    char* tab = strchr(line, '\t');
+                    if (line[0] == ';' || !tab || strlen(tab + 1) < 288) continue;
+                    std::vector<unsigned char> a(144);
+                    for (int i = 0; i < 144; ++i) { unsigned b = 0; sscanf_s(tab + 1 + 2 * i, "%2x", &b); a[i] = static_cast<unsigned char>(b); }
+                    if (a[4] | a[5] | a[6] | a[7]) arrays.push_back(a);
+                }
+                if (f) fclose(f);
+                objs = static_cast<unsigned char*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x600));
+                if (arrays.size() == 3) {
+                    const uintptr_t vt = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + 0x1230;
+                    memcpy(objs, &vt, 8);
+                    memcpy(objs + 8, arrays[0].data(), 144);
+                    for (int i = 0; i < 12; ++i) memcpy(objs + 0x200 + i * 16, arrays[1].data() + i * 12, 12);
+                    const unsigned char head[8] = {0x3C, 0xBE, 0xEC, 0xF7, 1, 0, 1, 1};
+                    memcpy(objs + 0x400, head, 8);
+                    memcpy(objs + 0x408, arrays[2].data(), 144);
+                    arrays.clear();
+                    arrays.shrink_to_fit();
+                } else {
+                    fwprintf(stdout, L"[host] camera: ACOResearch-Camera.txt missing or too short\n");
+                }
+                ++cstep;
+            }
+            else if (cstep == 1 && t > 3.0) { report(L"before"); ++cstep; }
+            else if (cstep == 2 && t > 6.0) { report(L"after F7 (scaled)"); ++cstep; }
+            else if (cstep == 3 && t > 9.0) { report(L"after 2nd F7 (restored)"); ++cstep; }
+            g_keyHeld = (t > 4.0 && t < 4.3) || (t > 7.0 && t < 7.3) ? VK_F7 : 0;
+        }
+        if (cameraModTest) {
+            static int cstep = 0;
+            static unsigned char* mem = nullptr;  // objects A, C, D, A2, then ACD_Ground#0..15, 0x100 apart
+            constexpr size_t kA = 0, kC = 0x100, kD = 0x200, kA2 = 0x300, kGround = 0x400, kB = kGround + 12 * 0x100;
+            constexpr size_t kS = kGround + 11 * 0x100, kSwim = kGround + 16 * 0x100, kW = kSwim + 5 * 0x100, kAim = kW + 0x100;
+            constexpr size_t kAim8 = kAim + 8 * 0x100, kMemSize = kAim + 15 * 0x100;  // Aiming#0..14; #8 = arrow drawn
+            // Vanilla numbers (first Vec3 and last Vec3) of B, S, W and Swim#0, for the per-situation checks.
+            static float vB[36], vS[36], vW[36], vSwim[36], vAim8[36];
+            const uintptr_t vt = reinterpret_cast<uintptr_t>(g_fakeCameraVtable);
+            const unsigned long long header = 0x0000000001010001ull;
+            auto plant = [&](size_t at, bool cls, unsigned long long head, const float* arr) {
+                if (cls) memcpy(mem + at, &vt, 8);
+                memcpy(mem + at + 8, &head, 8);
+                memcpy(mem + at + 16, arr, 144);
+            };
+            auto vec = [&](size_t at, int i) {
+                float v[3];
+                memcpy(v, mem + at + 16 + i * 12, 12);
+                wchar_t b[64];
+                swprintf_s(b, L"(%.3f %.3f %.3f)", v[0], v[1], v[2]);
+                return std::wstring(b);
+            };
+            // One object's first and last Vec3 against vanilla * distance + (side, 0, height).
+            auto isAt = [&](size_t at, const float* van, float dist, float side, float height) {
+                for (int i : {0, 11}) {
+                    float v[3];
+                    memcpy(v, mem + at + 16 + i * 12, 12);
+                    const float want[3] = {van[i * 3] * dist + side, van[i * 3 + 1] * dist, van[i * 3 + 2] * dist + height};
+                    for (int k = 0; k < 3; ++k)
+                        if (fabsf(v[k] - want[k]) > 1e-3f) return false;
+                }
+                return true;
+            };
+            auto situations = [&](const wchar_t* when, bool b, bool sn, bool w, bool sw) {
+                fwprintf(stdout, L"[host] t=%.1f camera per situation %ls: running B %ls, sneaking S %ls %ls, walking W %ls %ls, swimming %ls %ls -> %ls\n",
+                         t, when, b ? L"ok" : L"WRONG", vec(kS, 0).c_str(), sn ? L"ok" : L"WRONG", vec(kW, 0).c_str(),
+                         w ? L"ok" : L"WRONG", vec(kSwim, 0).c_str(), sw ? L"ok" : L"WRONG", b && sn && w && sw ? L"OK" : L"FAIL");
+                fflush(stdout);
+            };
+            // Aiming#8 (bow, arrow drawn) against vanilla * distance + (side, 0, height).
+            auto aiming = [&](const wchar_t* when, bool ok) {
+                fwprintf(stdout, L"[host] t=%.1f camera aiming %ls: Aiming#8 %ls -> %ls\n", t, when, vec(kAim8, 0).c_str(),
+                         ok ? L"OK" : L"FAIL");
+                fflush(stdout);
+            };
+            auto report = [&](const wchar_t* when) {
+                fwprintf(stdout, L"[host] t=%.1f camera %ls: A %ls  B %ls..%ls  C %ls  D %ls  A2 %ls\n", t, when, vec(kA, 0).c_str(),
+                         vec(kB, 0).c_str(), vec(kB, 11).c_str(), vec(kC, 0).c_str(), vec(kD, 0).c_str(), vec(kA2, 0).c_str());
+                fflush(stdout);
+            };
+            if (cstep == 0 && t > 1.0) {
+                // Pages of their own, as in the game (its camera objects are not on the process heap). On the heap,
+                // ACO Research's guard-page watch also caught the heap manager and other threads there: 4 runs in
+                // 10 crashed or hung.
+                mem = static_cast<unsigned char*>(VirtualAlloc(nullptr, kMemSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                float plain[36];
+                for (int i = 0; i < 12; ++i) plain[i * 3] = 0, plain[i * 3 + 1] = -4.0f, plain[i * 3 + 2] = 0.2f;
+                plant(kA, true, header, plain);
+#ifdef HAVE_CAMERA_RECORDS
+                for (const auto& r : camrecords::data::kRecords) {
+                    if (strcmp(r.name, "ACD_Ground") != 0) continue;
+                    const auto& asc = r.part[1];  // Ascension
+                    for (int i = 0; i < asc.count; ++i)
+                        plant(kGround + i * 0x100, true, header, camrecords::data::kArrays[camrecords::data::kSequence[asc.first + i]]);
+                    const float* v = camrecords::data::kArrays[camrecords::data::kSequence[r.part[0].first + 12]];
+                    fwprintf(stdout, L"[host] camera: B (ACD_Ground#12) vanilla numbers start (%.3f %.3f %.3f)\n", v[0], v[1], v[2]);
+                    memcpy(vB, v, sizeof vB);
+                    memcpy(vS, camrecords::data::kArrays[camrecords::data::kSequence[r.part[0].first + 11]], sizeof vS);
+                }
+                // The swimming record (the 5-array "Swim") right after ACD_Ground, as in the game; WalkIdle after it.
+                for (const auto& r : camrecords::data::kRecords) {
+                    const auto& asc = r.part[1];
+                    if (strcmp(r.name, "Swim") == 0 && asc.count == 5) {
+                        for (int i = 0; i < asc.count; ++i)
+                            plant(kSwim + i * 0x100, true, header, camrecords::data::kArrays[camrecords::data::kSequence[asc.first + i]]);
+                        memcpy(vSwim, camrecords::data::kArrays[camrecords::data::kSequence[r.part[0].first]], sizeof vSwim);
+                    }
+                    if (strcmp(r.name, "WalkIdle") == 0) {
+                        plant(kW, true, header, camrecords::data::kArrays[camrecords::data::kSequence[asc.first]]);
+                        memcpy(vW, camrecords::data::kArrays[camrecords::data::kSequence[r.part[0].first]], sizeof vW);
+                    }
+                    if (strcmp(r.name, "Aiming") == 0) {  // after WalkIdle (bow aiming; the test ini sets [Aiming] Close)
+                        for (int i = 0; i < asc.count && i < 15; ++i)
+                            plant(kAim + i * 0x100, true, header, camrecords::data::kArrays[camrecords::data::kSequence[asc.first + i]]);
+                        memcpy(vAim8, camrecords::data::kArrays[camrecords::data::kSequence[r.part[0].first + 8]], sizeof vAim8);
+                    }
+                }
+#endif
+                plant(kC, false, header, plain);
+                plant(kD, true, 0x0000000001010002ull, plain);
+                ++cstep;
+            }
+            else if (cstep == 1 && t > 3.0) { report(L"before (Game camera)"); ++cstep; }
+            else if (cstep == 2 && t > 6.5) { report(L"after F9 (Vanilla)"); ++cstep; }
+            else if (cstep == 3 && t > 7.4) { Capture(base + L"_name.bmp"); ++cstep; }
+            else if (cstep == 4 && t > 8.5) {
+                report(L"after F9 (Close 0.45, 0.35, 0.31, vanilla)");
+                // Close: running 0.45 x; sneaking +0.2 m up; walking like running (B's numbers); swimming 0.70 x, side 0.
+                situations(L"(Close; walking like running)", isAt(kB, vB, 0.45f, 0.35f, 0.31f), isAt(kS, vS, 0.45f, 0.35f, 0.51f),
+                           isAt(kW, vB, 0.45f, 0.35f, 0.31f), isAt(kSwim, vSwim, 0.70f, 0.0f, 0.31f));
+                aiming(L"(Close; [Aiming] side -0.7)", isAt(kAim8, vAim8, 0.45f, -0.35f, 0.31f));
+                ++cstep;
+            }
+            else if (cstep == 5 && t > 9.0) {
+                WritePrivateProfileStringW(L"Presets", L"Close", L"0.5, 0, 0, vanilla, hotkey", (dir + L"\\ThirdPersonCameraEditor.ini").c_str());
+                WritePrivateProfileStringW(L"Walking", L"Close", L"0.1, 0, 0", (dir + L"\\ThirdPersonCameraEditor.ini").c_str());
+                using ChangedFn = void (*)(const char*, const char*);
+                if (auto fn = reinterpret_cast<ChangedFn>(GetProcAddress(GetModuleHandleW(L"ThirdPersonCameraEditor.asi"), "ModMenu_SettingChanged"))) {
+                    fn("Presets", "Close");
+                    fn("Walking", "Close");
+                }
+                ++cstep;
+            }
+            else if (cstep == 6 && t > 10.0) {
+                report(L"after Close=0.5, 0, 0 from the Mod Menu");
+                // Walking now from its own (vanilla WalkIdle) numbers, 0.6 x; the rest follow Close's new line.
+                situations(L"(Close=0.5, 0, 0; walking +0.1, own camera)", isAt(kB, vB, 0.5f, 0, 0), isAt(kS, vS, 0.5f, 0, 0.2f),
+                           isAt(kW, vW, 0.6f, 0, 0), isAt(kSwim, vSwim, 0.75f, -0.35f, 0));
+                aiming(L"(Close=0.5, 0, 0; [Aiming] side -0.7)", isAt(kAim8, vAim8, 0.5f, -0.7f, 0));
+                ++cstep;
+            }
+            else if (cstep == 7 && t > 10.5) {
+                float a0[36];
+                for (int i = 0; i < 12; ++i) a0[i * 3] = 0, a0[i * 3 + 1] = -4.0f, a0[i * 3 + 2] = 0.2f;
+                memset(mem + kA, 0, 16 + 144);  // A is gone...
+                plant(kA2, true, header, a0);    // ...and A2 is new, with the game's numbers
+                g_loadStart(reinterpret_cast<uintptr_t>(g_eventObj));  // (also tells the Mod Menu a save is loaded)
+                g_controlsBack(reinterpret_cast<uintptr_t>(g_eventObj));
+                ++cstep;
+            }
+            else if (cstep == 8 && t > 13.5) { report(L"after a loading screen (A2 new)"); ++cstep; }
+            else if (cstep == 9 && t > 13.7) { g_pausePage(reinterpret_cast<uintptr_t>(g_eventObj)); ++cstep; }  // the menu opens from Esc
+            else if (cstep == 10 && t > 15.0) { Capture(base + L"_menu.bmp"); ++cstep; }
+            else if (cstep == 11 && t > 15.45) { Capture(base + L"_menu2.bmp"); ++cstep; }
+            else if (cstep == 12 && t > 15.85) { Capture(base + L"_menu3.bmp"); ++cstep; }
+            else if (cstep == 13 && t > 16.6) { g_pausePageGone(reinterpret_cast<uintptr_t>(g_eventObj)); ++cstep; }
+            else if (cstep == 14 && t > 17.0) {
+                wchar_t p[16];
+                GetPrivateProfileStringW(L"General", L"Preset", L"?", p, 16, (dir + L"\\ThirdPersonCameraEditor.ini").c_str());
+                fwprintf(stdout, L"[host] camera: Preset=%ls in the ini (expect 3)\n", p);
+                report(L"end");
+                ++cstep;
+            }
+            // Third Person Camera Editor's field of view (its test ini has no [FieldOfView]: the default 1.45 must win over the game's
+            // 1.15): at 6 s it must be 1.45; at 11 s the "player" moves the game's slider to 1.00 and turns AutoFOV on;
+            // at 12.5 s it must be 1.45 again with AutoFOV off.
+            // [Test] GameFovStart in the plugin's ini: the game's own value at start (default 1.15; 1.45 = the same as
+            // ours, which must not count as a change every frame).
+            static int fstep = 0;
+            static float fovStart = 1.15f;
+            if (fstep == 0) {
+                wchar_t v[32];
+                GetPrivateProfileStringW(L"Test", L"GameFovStart", L"1.15", v, 32, (dir + L"\\ThirdPersonCameraEditor.ini").c_str());
+                fovStart = static_cast<float>(_wtof(v));
+                SetFakeFovScale(fovStart);
+                ++fstep;
+            } else if (fstep == 1 && t > 6.0) {
+                fwprintf(stdout, L"[host] t=6.0 camera field of view: FOVScale %.3f (expect 1.450 over the game's %.2f) -> %ls\n",
+                         FakeFovScale(), fovStart, fabsf(FakeFovScale() - 1.45f) < 0.001f ? L"OK" : L"FAIL");
+                ++fstep;
+            } else if (fstep == 2 && t > 11.0) { SetFakeFovScale(1.0f); g_fakeGameSettings[kFakeAutoFov] = 1; ++fstep; }
+            else if (fstep == 3 && t > 12.5) {
+                const bool ok = fabsf(FakeFovScale() - 1.45f) < 0.001f && g_fakeGameSettings[kFakeAutoFov] == 0;
+                fwprintf(stdout, L"[host] t=12.5 camera field of view after the game's slider moved to 1.00 + AutoFOV on: FOVScale %.3f, "
+                         L"AutoFOV %d (expect 1.450, 0) -> %ls\n", FakeFovScale(), g_fakeGameSettings[kFakeAutoFov], ok ? L"OK" : L"FAIL");
+                ++fstep;
+            }
+            // The game "uses" camera object B: read every frame (ACO Research's camera-in-use reading at 17.2 s must
+            // list B, and only B, as read).
+            if (mem) {
+                static volatile float sink = 0;
+                float b[36];
+                memcpy(b, mem + kB + 16, sizeof b);
+                sink = sink + b[1];
+            }
+            g_menuPage = t > 14.4 && t < 15.2 ? 1 : t >= 15.2 && t < 15.6 ? 2 : t >= 15.6 && t < 16.0 ? 3 : 0;  // Camera's pages 1-3
+            g_keyHeld = (t > 4.0 && t < 4.3) || (t > 7.0 && t < 7.3) || (t > 15.3 && t < 15.6) ? VK_F9
+                        : (t > 14.0 && t < 14.3) || (t > 16.0 && t < 16.3)                   ? VK_END
+                        : t > 17.2 && t < 17.5                                                ? VK_F8
+                                                                                               : 0;
+        }
+        if (researchTest) {
+            static int rstep = 0;
+            const uintptr_t ev = reinterpret_cast<uintptr_t>(g_eventObj);
+            if (!g_playerData && t > 1.0) SetupFakePlayer();
+            if (rstep == 0 && t > 4.0) { g_loadStart(ev); ++rstep; }
+            else if (rstep == 1 && t > 5.0) { g_controlsBack(ev); ++rstep; }
+            else if (rstep == 2 && t > 6.4) { Capture(base + L"_mark.bmp"); ++rstep; }
+            else if (rstep == 3 && t > 7.0) { g_pausePage(ev); ++rstep; }
+            else if (rstep == 4 && t > 7.5) { g_pausePageGone(ev); ++rstep; }
+            else if (rstep == 5 && t > 8.0) { g_medStart(ev); ++rstep; }
+            else if (rstep == 6 && t > 8.5) { g_medEnd(ev); ++rstep; }
+            g_keyHeld = (t > 6.0 && t < 6.3) || (t > 20.5 && t < 20.8) ? VK_F11 : t > 9.0 && t < 9.3 ? VK_F10 : 0;
         }
         if (healthTest) {
             static int hstep = 0;
@@ -440,15 +1046,25 @@ int wmain(int argc, wchar_t** argv) {
             // A fast travel: loading starts at 3 s, the player arrives 2.7 km away and moves at 6.5 s.
             if (hstep == 0 && t > 3.0) { g_loadStart(reinterpret_cast<uintptr_t>(g_eventObj)); ++hstep; }
             else if (hstep == 1 && t > 6.0) { SetMatrix(0x90, 2400.0f, -1000.0f, 30.0f); ++hstep; }
+
             else if (hstep == 2 && t > 8.8) { Capture(base + L"_travel_draining.bmp"); ++hstep; }
             else if (hstep == 3 && t > 11.0) { Capture(base + L"_travel_done.bmp"); ++hstep; }
-            else if (hstep == 4 && t > 14.0) { g_bag[5].count += 7; ++hstep; }  // a looted animal: +7 leather
+            else if (hstep == 4 && t > 16.0) { g_bag[5].count += 7; ++hstep; }  // a looted animal: +7 leather (after the settle wait's bite)
             else if (hstep == 5 && t > 17.0) { g_character[0x94F] = 1; ++hstep; }  // swimming (the game's in-water flag)
             else if (hstep == 6 && t > 20.0) { g_bag[5].count += 3; g_bag[4].count += 40; ++hstep; }  // a chest: leather + drachmae
             else if (hstep == 7 && t > 22.0) { Capture(base + L"_starving.bmp"); ++hstep; }
-            // F8 (Food +30) at 30 s; W at 6.5 s; J (drink: a sip on land at 15.5 s, a refill in the water at 18 s).
-            g_keyHeld = t > 30.0 && t < 30.4 ? 0x77 : (t > 6.5 && t < 6.8 ? 'W' : 0);
+            // F8 (Food +30) at 30 s; J (drink: a sip on land at 15.5 s, a refill in the water at 18 s).
+            // W at 6.2 s while the loading screen still holds the world (must NOT end it), then at 7.2 s for real.
+            static bool controlsBack = false;  // the game hands back control at 6.8 s
+            if (!controlsBack && t > 6.8) { g_controlsBack(reinterpret_cast<uintptr_t>(g_eventObj)); controlsBack = true; }
+            g_walkFrozen = t < 7.0;
+            g_keyHeld = t > 30.0 && t < 30.4 ? 0x77 : ((t > 6.2 && t < 6.5) || (t > 7.2 && t < 7.6) ? 'W' : 0);
             if ((t > 15.5 && t < 15.8) || (t > 18.0 && t < 18.3)) g_keyHeld = 'J';
+            // H while the travel cost drains (bars back at 8.3 s): the bite must wait until 5 s after that (13.3 s),
+            // as the game crashed on 2026-12-06 when a bite ran right after a fast travel. _settle_wait.bmp: the note.
+            if (t > 9.0 && t < 9.3) g_keyHeld = 'H';
+            static bool settleShot = false;
+            if (!settleShot && t > 9.6) { Capture(base + L"_settle_wait.bmp"); settleShot = true; }
         }
         if (scenario) {
             // Report the damage spots whenever they change (the plugin rewrites/hooks them).

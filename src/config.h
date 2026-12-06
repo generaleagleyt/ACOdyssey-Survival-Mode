@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "ModMenuAPI.h"
+
 // One row of the [Food] table in Survival.ini.
 struct FoodItem {
     std::string name;        // shown in messages (UTF-8)
@@ -39,10 +41,6 @@ struct Config {
     float drinkHours = 0.5f;
     float energyHours = 0.6f;
 
-    // [Start] values used when there is no Survival.state yet (0-100)
-    float startFood = 100.0f;
-    float startDrink = 100.0f;
-    float startEnergy = 100.0f;
 
     // [HUD] positions and sizes are fractions of the screen (0-1), so they scale with resolution
     bool hudVisible = true;
@@ -71,7 +69,8 @@ struct Config {
     bool hudHideInMenus = true;   // hide the bars and the pack while a game menu or the Esc menu is open
     bool hudHideInShops = false;  // also hide them in a merchant's shop
     bool hudHideWhileLoading = true;  // hide them on loading screens
-    float hudLoadingMinSeconds = 3.0f;  // after this long, moving (WASD, Space, Shift, mouse button) ends a loading screen
+    float hudLoadingMinSeconds = 3.0f;  // fallback: after this long, the character walking ends a loading screen
+    float hudLoadingEndDelay = 1.5f;    // seconds after the game hands back control before the bars return
     std::wstring hudFont = L"segoeuib.ttf";  // a file in C:\Windows\Fonts, or a full path
 
     // [Keys] names like F7, H, 0x76
@@ -84,6 +83,11 @@ struct Config {
     bool eating = true;
     int keyEat = 'H';
     int keyDrink = 'J';
+    // [Gamepad] eat/drink with a pad: hold padHold, press padEat / padDrink (button bits, include\PadButtons.h)
+    bool padEnabled = true;
+    int padHold = 0x0080;    // RS (right stick click, R3)
+    int padEat = 0x0004;     // DpadLeft
+    int padDrink = 0x0008;   // DpadRight
 
     // [Meditation] Energy gained = PerMeditation + PerSecond x seconds (seconds capped at MaxSeconds)
     bool meditation = true;
@@ -115,6 +119,7 @@ struct Config {
     std::vector<int> effExhaustedBlockKeys = {VK_LBUTTON, VK_RBUTTON, 'F', '1', '2', '3', '4'};  // ...while Energy is empty (1-4: abilities)
 
     // [Travel] fast travel costs needs by the distance on the map
+    bool allowFastTravel = true;            // 0 = the game refuses fast travel (as during some story missions)
     bool travel = true;
     float travelRangeKmAtLevel1 = 2.0f;     // how far a level 1 player travels for one "range" of cost
     float travelRangeKmAtMaxLevel = 20.0f;  // ...and a player at MaxLevel (in between: grows evenly with level)
@@ -123,6 +128,10 @@ struct Config {
     float travelDrinkPerRange = 40.0f;
     float travelEnergyPerRange = 30.0f;
     float travelMinMetres = 200.0f;         // shorter moves across a loading screen cost nothing
+
+    // [Torches] the torch pulled out with T is a "Torch" item from the bag
+    bool torchItems = true;   // T needs a Torch in the bag; throwing one takes it, picking one up gives one
+    bool torchPopup = true;   // the game's "+1 Torch" pop-up when a picked-up torch goes into the bag
     float travelDrainDelaySeconds = 1.5f;   // after the HUD is back, wait this long...
     float travelDrainSeconds = 2.0f;        // ...then the bars go down over this long
 
@@ -231,12 +240,13 @@ struct Config {
     bool debugKeys = false;
     float debugAmount = 30.0f;
     bool saveToasts = false;  // short message when meters are stored/restored with a save
-    bool objectLog = false;  // log rarely built game objects after Esc / the object log key (finding new hooks)
-    int keyObjectLog = 0x7A; // F11: mark a moment for the object log
-    int keyProbe = 0;  // research: this key writes a memory snapshot (SurvivalSaves\probe); 0 = off
-    bool lootTrace = false;  // research: log which game code adds looted leather (CPU write trace)
     bool playerLog = true;          // log where the player is (testing the player finder, fast-travel distance)
     float playerLogSeconds = 120.0f; // ...also this often during play (0 = only around loading screens)
+    // Bag changes (eating, torches, spoilage, hunting, shop) wait during a loading screen and this long after it is over
+    // (the bars are back): the game crashed on 2026-12-06 when a drink was taken 1 s after the bars came back from a
+    // fast travel, while it was still clearing away the old area. Developer setting (the stand-in's quick-eating test
+    // sets 0); players keep the default.
+    float settleAfterLoadingSeconds = 5.0f;
 };
 
 namespace config {
@@ -244,4 +254,23 @@ namespace config {
 Config Load(const std::wstring& path);
 // A key's name as written in Survival.ini ("F6", "H", "Insert"), for on-screen hints.
 std::string KeyName(int vk);
+
+// ---- Single-value settings: one entry each, used to read the ini and to tell the ACO Mod Menu about them.
+// (Tables like [Food], lists, names and item IDs are read separately in Load.)
+enum class Kind { Bool, Float, Int, UInt, Color, Key, Pad };
+struct Setting {
+    const wchar_t* section;
+    const wchar_t* key;
+    Kind kind;
+    // The Config member (only the one matching `kind` is set).
+    bool Config::*b = nullptr;
+    float Config::*f = nullptr;
+    int Config::*i = nullptr;
+    unsigned Config::*u = nullptr;
+    float lo = 0, hi = 0;  // allowed values (Float, Int, UInt); out of range in the ini = default
+};
+// Every single-value setting with its type, range and default, for the Mod Menu's ModMenu_GetSettings.
+const std::vector<ModMenuSetting>& Describe();
+// Re-reads one setting (or the [Food]/[Spoilage] tables) after the Mod Menu wrote it. False = only read at start.
+bool Reload(Config& c, const std::wstring& section, const std::wstring& key);
 }

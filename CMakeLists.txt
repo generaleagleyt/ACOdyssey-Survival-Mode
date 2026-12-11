@@ -26,7 +26,7 @@ add_library(Survival SHARED
     src/gamepad.cpp
     src/survivalevents.cpp
     src/survival.cpp)
-aco_kit_use(Survival log sigscan startup overlay input gameevents callwatch player inventory)
+aco_kit_use(Survival log sigscan startup overlay input gameevents callwatch player inventory gamestates)
 target_include_directories(Survival PRIVATE include)
 target_compile_definitions(Survival PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(Survival PRIVATE /W4 /utf-8)

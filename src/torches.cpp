@@ -37,7 +37,6 @@ const char* kSigToggleHooked =  // the same after another plugin put a 5-byte ju
     "E9 ?? ?? ?? ?? 48 89 6C 24 20 57 48 83 EC 20 48 89 74 24 30 48 8B F2 C6 44 24 40 00 41 0F B6 F8 48 8B D9 45 84 C0 "
     "74 ?? 48 8B 89 50 01 00 00 E8";
 constexpr const char* kTorchClass = "TorchComponent";
-constexpr int kTypeFnSlot = 8;
 constexpr int kSlotDelete = 0;     // deleting destructor
 constexpr int kSlotLetGo = 86;     // (torch, character, ...): a character's hand lets go (put away, thrown, dropped)
 constexpr int kSlotPickedUp = 90;  // (torch, character, ...): a character picks it up from the ground
@@ -105,45 +104,15 @@ void OnDeleted(int, const uint64_t* regs) {
         if (g.torch == regs[callwatch::RCX]) g.deleted = true;
 }
 
-uint32_t Crc32(const char* s) {  // same as zlib.crc32: game type ids are the CRC32 of the class name
-    uint32_t c = 0xFFFFFFFFu;
-    for (; *s; ++s) {
-        c ^= static_cast<uint8_t>(*s);
-        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-    }
-    return ~c;
-}
-
 bool InImage(uintptr_t p) { return p > g_base && p < g_end; }
 
-// The class's vtable: the one place in the exe's data that points at its type function (in slot 8).
+// The class's vtable (the kit's sigscan::FindVtable), with the reason in the log when it isn't found.
 uintptr_t FindVtable(const char* cls) {
-    const uint32_t id = Crc32(cls);
-    char pattern[32];
-    snprintf(pattern, sizeof pattern, "B8 %02X %02X %02X %02X C3", id & 0xFF, (id >> 8) & 0xFF, (id >> 16) & 0xFF, id >> 24);
-    int count = 0;
-    const uintptr_t typeFn = sigscan::Find(pattern, &count);
-    if (count != 1) {
-        LOG("torches: %s type function found %d times (need 1)", cls, count);
-        return 0;
-    }
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    std::vector<uintptr_t> hits;
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
-        const DWORD ch = sec->Characteristics;
-        if (!(ch & IMAGE_SCN_CNT_INITIALIZED_DATA) || (ch & IMAGE_SCN_MEM_EXECUTE) || !(ch & IMAGE_SCN_MEM_READ)) continue;
-        const auto* p = reinterpret_cast<const uintptr_t*>(g_base + sec->VirtualAddress);
-        const size_t n = std::min(sec->Misc.VirtualSize, sec->SizeOfRawData) / 8;
-        for (size_t k = kTypeFnSlot; k < n; ++k)
-            if (p[k] == typeFn) hits.push_back(reinterpret_cast<uintptr_t>(p + k - kTypeFnSlot));
-    }
-    if (hits.size() != 1) {
-        LOG("torches: %s vtable found %zu times (need 1)", cls, hits.size());
-        return 0;
-    }
-    return hits[0];
+    int typeFns = 0, vtables = 0;
+    const uintptr_t vt = sigscan::FindVtable(cls, &typeFns, &vtables);
+    if (typeFns != 1) LOG("torches: %s type function found %d times (need 1)", cls, typeFns);
+    else if (!vt) LOG("torches: %s vtable found %d times (need 1)", cls, vtables);
+    return vt;
 }
 
 void Message(const char* m) { g_message = m; }

@@ -19,11 +19,13 @@
 #include "survivalevents.h"
 #include "pack.h"
 #include "fasttravel.h"
+#include "gamestates.h"
 #include "ModMenuAPI.h"
 #include "overlay.h"
 #include "player.h"
 #include "saves.h"
 #include "torches.h"
+#include "waterskin_art.h"
 
 namespace survival {
 namespace {
@@ -55,6 +57,19 @@ constexpr int kGameplayKeys[] = {'W', 'A', 'S', 'D', VK_SPACE, VK_SHIFT, VK_LBUT
 constexpr float kPackPaddingRows = 0.35f;   // empty space around the panel's contents
 constexpr float kPackHintGapRows = 0.25f;   // gap above the key hints
 constexpr float kPackSelectAlpha = 0.30f;   // opacity of the selected row's highlight
+
+// The waterskin right of the bars ([HUD] WaterSkin, WaterSkinSize): the drawing in art/waterskin.webp, split by
+// tools/make_waterskin.py into layers (src/waterskin_art.h), each tinted below; it fills like a bar, by area (one sip
+// of five = a fifth of the water). The layers are resized to the size on screen once (and again when it changes), so
+// they are drawn pixel for pixel.
+constexpr float kSkinGap = 0.2f;                  // from the bars' right end to the drawing (share of its height)
+constexpr unsigned kSkinCorkColor = 0xC9A55A;     // the cork (the strap, bag and neck take the HUD text colour)
+constexpr float kSkinWallAlpha = 0.95f;           // opacity of the strap, bag and neck...
+constexpr float kSkinLineAlpha = 0.9f;            // ...of the black lines
+constexpr float kSkinLevelSpeed = 1.5f;           // the water level moves at most this share of the bag per second
+constexpr float kSkinLevelLift = 0.03f;           // the water line drawn this much higher (share of the drawing's
+                                                  // height) when full, less in proportion with less water: by area
+                                                  // alone 4/5 looked low
 
 // Shop tiles: the drachma coin left of the price, sized and spaced in heights of the price text.
 constexpr float kCoinSize = 1.15f;
@@ -162,6 +177,8 @@ Config g_cfg;
 std::wstring g_dir;
 bool g_perSave = false;
 bool g_active = false;  // false until a save is loaded or written (launch / main menu)
+// Low meters have effects: the needs exist ([Drain] Enabled) and their effects are on ([Effects] Enabled).
+bool EffectsOn() { return g_active && g_cfg.needs && g_cfg.effects; }
 Meter g_meters[3];
 enum { kFood, kDrink, kEnergy };
 bool g_hudVisible = true;
@@ -363,7 +380,7 @@ float TravelRangeKm(int level) {
 // Fast travel costs Food, Drink and Energy by the map distance compared with the player's range ([Travel]).
 // The cost waits until the HUD is back (UpdateTravelDrain), so the player sees the bars go down.
 void ChargeTravel(float metres) {
-    if (!g_cfg.travel || !g_active || metres < g_cfg.travelMinMetres) return;
+    if (!g_cfg.needs || !g_cfg.travel || !g_active || metres < g_cfg.travelMinMetres) return;
     FinishTravelNow();
     const float km = metres / 1000.0f;
     const int level = player::Level();
@@ -1175,7 +1192,7 @@ void OnGameEvent(const gameevents::Event& e) {
         return;
     }
     if (e.kind != gameevents::MeditationStart && e.kind != gameevents::MeditationEnd) return;
-    if (!g_cfg.meditation && !g_meditating) return;  // switched off ([Meditation] Enabled, settings menu)
+    if (!(g_cfg.meditation && g_cfg.needs) && !g_meditating) return;  // switched off ([Meditation] or [Drain] Enabled)
     if (e.kind == gameevents::MeditationStart) {
         if (!g_meditating) {
             g_medLive[0] = g_medLive[1] = g_medLive[2] = 0.0f;
@@ -1233,7 +1250,7 @@ void KeepAfterMeditation(int m, float before) {
 
 // While meditating, time passes: Energy rises and Food / Drink fall second by second (up to MaxSeconds).
 void MeditationLive(float dt) {
-    if (!g_meditating || !g_active || g_medLiveSec >= g_cfg.medMaxSeconds) return;
+    if (!g_meditating || !g_active || !g_cfg.needs || g_medLiveSec >= g_cfg.medMaxSeconds) return;
     const float left = g_cfg.medMaxSeconds - g_medLiveSec;
     const float s = dt < left ? dt : left;
     g_medLiveSec += s;
@@ -1256,7 +1273,7 @@ void MeditationLive(float dt) {
 
 // The level of a meter: fine, low (below [Effects] LowAt) or empty.
 Hunger LevelOf(float value) {
-    if (!g_active || !g_cfg.effects) return kFed;
+    if (!EffectsOn()) return kFed;
     return value <= 0.0f ? kStarving : value < g_cfg.effLowAt ? kHungry : kFed;
 }
 
@@ -1268,7 +1285,7 @@ void UpdateThirst() {
     if (t == g_thirst) return;
     LOG("effects: %s (drink %.1f) -> adrenaline gains x%.2f", t == kStarving ? "parched" : t == kHungry ? "thirsty" : "not thirsty",
         g_meters[kDrink].value, factor);
-    if (g_active) {
+    if (g_active && g_cfg.needs) {
         char msg[96];
         if (t == kFed) std::snprintf(msg, sizeof msg, "%s", kMsgQuenched);
         else if (factor <= 0.0f) std::snprintf(msg, sizeof msg, "%s", kMsgParchedNone);
@@ -1287,7 +1304,7 @@ void UpdateHungerHealth(float dt) {
     static int shownTier = 0;  // 0 fed, 1 hungry, 2 starving: for the one-time messages
     static int zeroTimes = 0;  // times health reached 0 in this starving spell (message once, log a few)
     const float food = g_meters[kFood].value;
-    const bool on = g_active && g_cfg.effects && !g_loading;
+    const bool on = EffectsOn() && !g_loading;
     const bool starving = on && food <= 0.0f;
     const bool hungry = on && !starving && food < g_cfg.effLowAt;
     const bool justDefeated = g_lastDefeat && GetTickCount64() - g_lastDefeat < kDefeatHealGraceMs;
@@ -1355,12 +1372,12 @@ void UpdateEffects() {
     UpdateThirst();
     const float food = g_meters[kFood].value;
     Hunger h = kFed;
-    if (g_active && g_cfg.effects) h = food <= 0.0f ? kStarving : food < g_cfg.effLowAt ? kHungry : kFed;
+    if (EffectsOn()) h = food <= 0.0f ? kStarving : food < g_cfg.effLowAt ? kHungry : kFed;
     const float damage = h == kStarving ? g_cfg.effDamageWhenStarving : h == kHungry ? g_cfg.effDamageWhenHungry : 1.0f;
     effects::SetDamageFactor(damage);
     if (h == g_hunger) return;
     LOG("effects: %s (food %.1f) -> damage x%.2f", h == kStarving ? "starving" : h == kHungry ? "hungry" : "fed", food, damage);
-    if (g_active) {
+    if (g_active && g_cfg.needs) {
         char msg[96];
         if (h == kFed) std::snprintf(msg, sizeof msg, "%s", kMsgFed);
         else std::snprintf(msg, sizeof msg, h == kStarving ? kMsgStarvingFmt : kMsgHungryFmt, damage * 100.0f);
@@ -1368,6 +1385,27 @@ void UpdateEffects() {
     }
     g_hunger = h;
 }
+
+// Dialogues: the game's own "is the player in a dialogue?" (its AI's state 0x4C; kit gamestates), asked once a
+// frame on the render thread. -1 = can't be asked (other game version, no character): the bars stay.
+int g_talking = 0;
+int g_talks = 0;          // dialogues seen this session (for the log)
+float g_talkSince = 0.0f;  // g_clock when the current one started
+
+void UpdateDialogue() {
+    const int now = g_cfg.hudHideInDialogues ? gamestates::InDialogue(player::Character()) : -1;
+    const bool was = g_talking == 1, is = now == 1;
+    if (is && !was) {
+        g_talkSince = g_clock;
+        LOG("hud: a dialogue started (the game's state 0x4C; %d so far): the bars are hidden", ++g_talks);
+    } else if (was && !is) {
+        LOG("hud: the dialogue is over after %.1f s: the bars are back", g_clock - g_talkSince);
+    }
+    g_talking = now;
+}
+// The bars, the waterskin, the status lines and the messages stay off screen in dialogues (HideInDialogues); messages
+// wait until it is over.
+bool HiddenInDialogue() { return g_talking == 1 && g_cfg.hudHideInDialogues; }
 
 // The bars and the pack stay off screen while a game menu or the Esc menu is open (and in shops, if set).
 bool HiddenByMenu() {
@@ -1382,7 +1420,7 @@ void UpdateEnergyEffects(float dt) {
     static int shown = 0;  // 0 rested, 1 tired, 2 exhausted
     static float sinceReport = 0.0f;
     const float energy = g_meters[kEnergy].value;
-    const bool on = g_active && g_cfg.effects && !g_loading;
+    const bool on = EffectsOn() && !g_loading;
     const int tier = !on ? 0 : energy <= 0.0f ? 2 : energy < g_cfg.effTiredAt ? 1 : 0;
     player::SetSpeed(tier == 2 ? g_cfg.effSpeedWhenExhausted : tier == 1 ? g_cfg.effSpeedWhenTired : 1.0f);
     std::vector<int> keys;
@@ -1431,7 +1469,7 @@ struct StatusLine {
 };
 std::vector<StatusLine> StatusLines() {
     std::vector<StatusLine> out;
-    if (!g_active || !g_cfg.effects) return out;
+    if (!EffectsOn()) return out;
     char buf[64];
     // The first effect follows a colon, the others a comma.
     auto join = [](std::string& s, const std::string& part) { s += s.find(':') == std::string::npos ? ": " + part : ", " + part; };
@@ -1556,6 +1594,126 @@ void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col) {
     const ImU32 shadow = IM_COL32(0, 0, 0, 170);
     IconShape(dl, icon, ImVec2(c.x + 1, c.y + 1), s, shadow, shadow);
     IconShape(dl, icon, c, s, col, IM_COL32(0, 0, 0, 150));
+}
+
+// ---- The waterskin next to the bars ----
+// The drawing's layers at one size on screen: one picture, the four layers side by side (lines, walls, cork,
+// inside), white with the layer as opacity, so a tint gives each its colour.
+struct SkinPicture {
+    uint64_t texture = 0;
+    int w = 0, h = 0;            // one layer's size in pixels
+    std::vector<float> below;    // below[r] = the inside's area in rows r..h-1 (in pixels)
+};
+
+// A run-length coded layer (see waterskin_art.h), unpacked.
+std::vector<float> SkinLayer(const unsigned char* rle, size_t bytes) {
+    std::vector<float> out;
+    out.reserve(static_cast<size_t>(skinart::kW) * skinart::kH);
+    for (size_t i = 0; i + 1 < bytes; i += 2) out.insert(out.end(), rle[i], rle[i + 1] / 255.0f);
+    out.resize(static_cast<size_t>(skinart::kW) * skinart::kH, 0.0f);
+    return out;
+}
+
+// Shrinks (or grows) a layer to w x h, each new pixel the average of what it covers.
+std::vector<float> SkinResize(const std::vector<float>& src, int w, int h) {
+    const int sw = skinart::kW, sh = skinart::kH;
+    // One direction at a time: weights of the source pixels each new pixel covers.
+    auto weights = [](int from, int to, int i, std::vector<std::pair<int, float>>& out) {
+        out.clear();
+        const float scale = static_cast<float>(from) / to;
+        const float a = i * scale, b = (i + 1) * scale;
+        if (scale <= 1.0f) {  // growing: plain linear between the two nearest source pixels
+            const float c = std::clamp((i + 0.5f) * scale - 0.5f, 0.0f, from - 1.0f);
+            const int k = static_cast<int>(c);
+            const float f = c - k;
+            out.emplace_back(k, 1.0f - f);
+            if (k + 1 < from) out.emplace_back(k + 1, f);
+            return;
+        }
+        for (int k = static_cast<int>(a); k < from && k < b; ++k) {
+            const float cover = std::min(b, k + 1.0f) - std::max(a, static_cast<float>(k));
+            if (cover > 0.0f) out.emplace_back(k, cover / scale);
+        }
+    };
+    std::vector<float> rows(static_cast<size_t>(w) * sh), out(static_cast<size_t>(w) * h);
+    std::vector<std::pair<int, float>> wt;
+    for (int x = 0; x < w; ++x) {
+        weights(sw, w, x, wt);
+        for (int y = 0; y < sh; ++y) {
+            float v = 0.0f;
+            for (auto [k, f] : wt) v += src[static_cast<size_t>(y) * sw + k] * f;
+            rows[static_cast<size_t>(y) * w + x] = v;
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        weights(sh, h, y, wt);
+        for (int x = 0; x < w; ++x) {
+            float v = 0.0f;
+            for (auto [k, f] : wt) v += rows[static_cast<size_t>(k) * w + x] * f;
+            out[static_cast<size_t>(y) * w + x] = v;
+        }
+    }
+    return out;
+}
+
+// The picture for a drawing `height` pixels tall (made again when the height changes; 0 = not made).
+const SkinPicture& SkinPictureFor(int height) {
+    static SkinPicture pic;
+    static int failedAt = -1;
+    if (pic.texture && pic.h == height) return pic;
+    if (failedAt == height) return pic;
+    overlay::ReleaseTexture(pic.texture);
+    pic = SkinPicture{};
+    const int h = std::max(4, height), w = std::max(1, static_cast<int>(std::lround(static_cast<double>(skinart::kW) * h / skinart::kH)));
+    const std::vector<float> layers[4] = {
+        SkinResize(SkinLayer(skinart::kLines, sizeof skinart::kLines), w, h),
+        SkinResize(SkinLayer(skinart::kWalls, sizeof skinart::kWalls), w, h),
+        SkinResize(SkinLayer(skinart::kCork, sizeof skinart::kCork), w, h),
+        SkinResize(SkinLayer(skinart::kInside, sizeof skinart::kInside), w, h)};
+    std::vector<uint32_t> rgba(static_cast<size_t>(w) * 4 * h);
+    for (int l = 0; l < 4; ++l)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float v = std::clamp(layers[l][static_cast<size_t>(y) * w + x], 0.0f, 1.0f);
+                rgba[static_cast<size_t>(y) * w * 4 + l * w + x] = (static_cast<uint32_t>(std::lround(v * 255)) << 24) | 0xFFFFFFu;
+            }
+    pic.texture = overlay::CreateTexture(rgba.data(), w * 4, h);
+    if (!pic.texture) {
+        failedAt = height;
+        LOG("hud: the waterskin picture (%dx%d) could not be made", w, h);
+        return pic;
+    }
+    pic.w = w, pic.h = h;
+    pic.below.assign(static_cast<size_t>(h) + 1, 0.0f);
+    for (int y = h - 1; y >= 0; --y) {
+        float row = 0.0f;
+        for (int x = 0; x < w; ++x) row += layers[3][static_cast<size_t>(y) * w + x];
+        pic.below[y] = pic.below[y + 1] + row;
+    }
+    LOG("hud: waterskin picture made at %dx%d", w, h);
+    return pic;
+}
+
+// The waterskin with its top left corner at `at` (whole pixels), `share` of it full of water.
+void DrawWaterSkin(ImDrawList* dl, const SkinPicture& pic, ImVec2 at, float share) {
+    const float w = static_cast<float>(pic.w), h = static_cast<float>(pic.h);
+    auto layer = [&](int l, float top, ImU32 tint) {  // one layer, from row `top` down
+        const float u0 = l * 0.25f, u1 = u0 + 0.25f;
+        dl->AddImage(static_cast<ImTextureID>(pic.texture), ImVec2(at.x, at.y + top), ImVec2(at.x + w, at.y + h),
+                     ImVec2(u0, top / h), ImVec2(u1, 1.0f), tint);
+    };
+    layer(3, 0.0f, Rgb(g_cfg.hudBarBackgroundColor, g_cfg.hudBackgroundAlpha));
+    if (share > 0.0f) {
+        // The water line: the row with `share` of the inside's area below it, raised a little; on a whole row.
+        const float want = share * pic.below[0];
+        int top = pic.h;
+        while (top > 0 && pic.below[top - 1] <= want) --top;
+        top = std::max(0, top - static_cast<int>(std::lround(kSkinLevelLift * share * h)));
+        if (top < pic.h) layer(3, static_cast<float>(top), Rgb(g_cfg.hudDrinkColor, 0.95f));
+    }
+    layer(1, 0.0f, Rgb(g_cfg.hudTextColor, kSkinWallAlpha));
+    layer(2, 0.0f, Rgb(kSkinCorkColor, kSkinWallAlpha));
+    layer(0, 0.0f, IM_COL32(0, 0, 0, static_cast<int>(kSkinLineAlpha * 255)));
 }
 
 void Shadowed(ImDrawList* dl, float px, ImVec2 at, ImU32 color, const char* text) {
@@ -1749,7 +1907,7 @@ std::vector<std::pair<std::wstring, std::wstring>> g_changed;
 void PadCombos(bool focused) {
     static unsigned was = 0;
     static int logged = 0;
-    const bool live = g_cfg.padEnabled && focused && g_active && g_cfg.eating && g_menusOpen == 0 && g_pausePages == 0 &&
+    const bool live = g_cfg.padEnabled && focused && g_active && g_cfg.eating && g_cfg.needs && g_menusOpen == 0 && g_pausePages == 0 &&
                       !g_inShop && !g_loading;
     const unsigned hold = static_cast<unsigned>(g_cfg.padHold);
     const unsigned eat = static_cast<unsigned>(g_cfg.padEat), drink = static_cast<unsigned>(g_cfg.padDrink);
@@ -1812,7 +1970,7 @@ void Draw(HWND hwnd, bool focused) {
     const float flash = 0.5f + 0.5f * std::sin(g_clock * g_cfg.hudEmptyFlashSpeed);  // 0..1, for empty meters
     const Icon icons[3] = {kIconLoaf, kIconJar, kIconMoon};
 
-    if (g_hudVisible && g_active && !HiddenByMenu()) {
+    if (g_hudVisible && g_active && g_cfg.needs && !HiddenByMenu() && !HiddenInDialogue()) {
         float y = g_cfg.hudY * H;
         for (int i = 0; i < 3; ++i) {
             const Meter& m = g_meters[i];
@@ -1833,8 +1991,22 @@ void Draw(HWND hwnd, bool focused) {
             if (fill > 0.5f) dl->AddRectFilled(a, ImVec2(a.x + fill, b.y), Rgb(m.color, low ? pulse : 0.95f));
             y += step;
         }
+        // The waterskin right of the bars, its middle level with the middle bar; the water follows the sips left.
+        static float shown = -1.0f, shownAt = 0.0f;
+        if (g_cfg.hudWaterSkin && g_cfg.packWaterSkin && pack::HasWaterSkin() && pack::MaxSips() > 0) {
+            const float target = static_cast<float>(pack::Sips()) / pack::MaxSips();
+            const float move = kSkinLevelSpeed * (g_clock - shownAt);
+            shown = shown < 0.0f ? target : shown < target ? std::min(target, shown + move) : std::max(target, shown - move);
+            shownAt = g_clock;
+            const SkinPicture& pic = SkinPictureFor(static_cast<int>(std::lround(g_cfg.hudWaterSkinSize * H)));
+            if (pic.texture) {
+                const float left = x + labelW + barW + pic.h * kSkinGap;
+                const float middle = g_cfg.hudY * H + step + barH * 0.5f;
+                DrawWaterSkin(dl, pic, ImVec2(std::round(left), std::round(middle - 0.5f * pic.h)), shown);
+            }
+        }
     }
-    const bool tiles = g_inShop && g_active && g_cfg.shop && g_cfg.shopHud && g_hudVisible && !g_loading;
+    const bool tiles = g_inShop && g_active && g_cfg.needs && g_cfg.eating && g_cfg.shop && g_cfg.shopHud && g_hudVisible && !g_loading;
     // The mouse, in the game window's pixels, and a new left click this frame.
     POINT mouse{-1, -1};
     if (focused && GetCursorPos(&mouse)) ScreenToClient(hwnd, &mouse);
@@ -1850,10 +2022,11 @@ void Draw(HWND hwnd, bool focused) {
     } else {
         g_shopHover = false;
     }
-    if (g_packOpen && g_active && g_cfg.pack && !HiddenByMenu()) DrawPack(dl, W, H);  // over the shop tiles
+    if (g_packOpen && g_active && g_cfg.needs && g_cfg.pack && !HiddenByMenu()) DrawPack(dl, W, H);  // over the shop tiles
     if (g_loading && g_cfg.hudHideWhileLoading) return;  // messages wait until the loading screen ends
+    if (HiddenInDialogue()) return;                        // ... and until the dialogue is over
     float ty = g_cfg.hudY * H + step * 3.0f + fontPx * 0.2f;
-    if (g_cfg.hudStatus && g_hudVisible && g_active && !HiddenByMenu()) {
+    if (g_cfg.hudStatus && g_hudVisible && g_active && !HiddenByMenu() && !HiddenInDialogue()) {
         // Each active penalty: the need's icon in its colour, then what it does, until it's fixed.
         const float s = fontPx * 0.95f;
         for (const StatusLine& line : StatusLines()) {
@@ -1919,6 +2092,7 @@ void Frame(float dt, HWND gameWindow) {
     if (dt < 0) dt = 0;
     if (dt > 0.5f) dt = 0.5f;  // a hitch never drains a big chunk at once
     g_clock += dt;
+    UpdateDialogue();
     const HWND fg = GetForegroundWindow();
     const bool focused = fg == gameWindow || fg == GetAncestor(gameWindow, GA_ROOT);
 
@@ -1927,7 +2101,7 @@ void Frame(float dt, HWND gameWindow) {
 
     const bool menuPause = g_cfg.pauseInMenus && (g_menusOpen > 0 || g_pausePages > 0 || g_inShop || g_loading);
     g_metersRunning = g_active && !menuPause && (!g_cfg.pauseWhenUnfocused || focused);
-    if (g_metersRunning) {
+    if (g_metersRunning && g_cfg.needs) {  // (g_metersRunning = play time passes: hunting and spoilage use it too)
         for (Meter& m : g_meters) {
             m.value -= dt * 100.0f / (m.hours * 3600.0f);
             Clamp(m);
@@ -1980,7 +2154,7 @@ void Frame(float dt, HWND gameWindow) {
             LOG("debug: test key: all meters refilled");
         }
     }
-    if (g_active && g_cfg.eating) {
+    if (g_active && g_cfg.eating && g_cfg.needs) {
         if (Pressed(g_cfg.keyEat, keys)) TryConsume(kFood);
         if (Pressed(g_cfg.keyDrink, keys)) TryConsume(kDrink);
         RunQueuedBite();
@@ -1988,7 +2162,7 @@ void Frame(float dt, HWND gameWindow) {
         g_queuedBite = -1;
     }
     PadCombos((focused || g_testKey != nullptr) && !ModMenu_IsOpenNow());  // the stand-in game is never in front
-    if (g_active && g_cfg.pack) {
+    if (g_active && g_cfg.pack && g_cfg.needs) {
         // Every key is read each frame (so a held key isn't seen as a new press later); acted on only while open.
         const bool open = Pressed(g_cfg.keyPackOpen, keys), up = Pressed(g_cfg.keyPackUp, keys);
         const bool down = Pressed(g_cfg.keyPackDown, keys), use = Pressed(g_cfg.keyPackUse, keys);
@@ -2062,7 +2236,8 @@ void Frame(float dt, HWND gameWindow) {
     UpdateHunting(dt);
     UpdateSpoilage(dt);
     UpdateTorches();
-    if (g_loading && g_cfg.hudHideWhileLoading)  // hidden messages keep their full time for after loading
+    // Hidden messages keep their full time for after the loading screen or the dialogue.
+    if ((g_loading && g_cfg.hudHideWhileLoading) || HiddenInDialogue())
         for (Toast& t : g_toasts) t.until += dt;
     while (!g_toasts.empty() && g_toasts.front().until < g_clock) g_toasts.pop_front();
 

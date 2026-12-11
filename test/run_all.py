@@ -31,7 +31,7 @@ SCENARIOS = {
     'health': (46, ['[Drain]', 'FoodHours=0.01', '[Debug]', 'DebugKeys=1'], []),
     'pad': (12, [], []),
     'torch': (18, ['[Saves]', 'PerSave=0'], []),
-    'menu': (23, [], ['menu']),
+    'menu': (26, [], ['menu']),
     'research': (23, [], ['research']),
     'camera': (11, [], ['research', 'camera']),
     'cameramod': (20, [], ['cameramod', 'research']),

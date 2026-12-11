@@ -96,7 +96,33 @@ extern "C" __declspec(dllexport) unsigned SurvivalTest_PadButtons() { return g_p
 // ---- Stand-in player: player data -> handle at +0x1A50 -> character holding a local matrix (near 0,0)
 // and a world matrix. The plugin must pick the world one and log the fast-travel distance.
 alignas(16) static unsigned char g_playerDataObj[0x2000];
-alignas(16) static unsigned char g_character[0x1000];  // +0xEEF: in-water flag
+alignas(16) static unsigned char g_character[0x4000];
+// The game keeps "in water" in the character's FireComponent: two FireParticles (0x4F0 and 0x860 after it), each with
+// a water block at +0xF0 (FF x8, two 1.0f at +0x28, 0.6f at +0x34, flag at +0x3F). The game's FireComponent moves
+// with the size of the part of the character before it; here it is past 0x2000, where Survival 0.3.0 stopped looking
+// (its waterskin then never refilled).
+constexpr size_t kFakeFireAt = 0x2400, kFakeParticleLow = kFakeFireAt + 0x4F0, kFakeParticleHigh = kFakeFireAt + 0x860;
+constexpr size_t kFakeFlagLow = kFakeParticleLow + 0xF0 + 0x3F, kFakeFlagHigh = kFakeParticleHigh + 0xF0 + 0x3F;
+static uintptr_t g_fakeFireVtable[16], g_fakeParticleVtable[16];
+extern "C" __declspec(dllexport) void SurvivalTest_FireClasses(uintptr_t* component, uintptr_t* particle) {
+    *component = reinterpret_cast<uintptr_t>(g_fakeFireVtable);
+    *particle = reinterpret_cast<uintptr_t>(g_fakeParticleVtable);
+}
+static void PlantFakeFire() {
+    const uintptr_t ch = reinterpret_cast<uintptr_t>(g_character), fire = ch + kFakeFireAt;
+    *reinterpret_cast<uintptr_t*>(fire) = reinterpret_cast<uintptr_t>(g_fakeFireVtable);
+    *reinterpret_cast<uintptr_t*>(fire + 0x10) = ch;
+    const float one = 1.0f, six = 0.6f;
+    for (size_t p : {kFakeParticleLow, kFakeParticleHigh}) {
+        unsigned char* q = g_character + p;
+        *reinterpret_cast<uintptr_t*>(q) = reinterpret_cast<uintptr_t>(g_fakeParticleVtable);
+        *reinterpret_cast<uintptr_t*>(q + 0x38) = fire;
+        memset(q + 0xF0, 0xFF, 8);
+        memcpy(q + 0xF0 + 0x28, &one, 4);
+        memcpy(q + 0xF0 + 0x2C, &one, 4);
+        memcpy(q + 0xF0 + 0x34, &six, 4);
+    }
+}
 alignas(16) static float g_timeScaleBlock[16] = {1.0f, 1.0f, 0, 0, 1.0f};  // +0x10 = the character's time scale
 struct FakeHandle {
     void* object;
@@ -218,6 +244,17 @@ __declspec(allocate(".survt")) __declspec(align(16)) static const unsigned char 
     0xCC, 0xCC, 0xCC, 0xCC,
     // assassin damage getter: mov eax,[rcx+194h]; ret
     0x8B, 0x81, 0x94, 0x01, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+// Stand-in "is this character in a dialogue?" routine (the game's exe+0x21E3AB0, same bytes, found by the kit's
+// gamestates by them): its state lookup here returns the character itself, its state test reads the byte at
+// character +0x3000 (1 = in a dialogue). The health scenario sets it from 11.5 to 12.5 s.
+constexpr size_t kFakeTalking = 0x3000;
+__declspec(allocate(".survt")) __declspec(align(16)) static const unsigned char g_fakeInDialogue[64] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xCA, 0xE8, 0x24, 0x00, 0x00, 0x00,        // sub rsp,28h; mov rcx,rdx; call +48
+    0x48, 0x85, 0xC0, 0x74, 0x18, 0xBA, 0x4C, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xC8,  // test; jz +41; mov edx,4Ch; mov rcx,rax
+    0xE8, 0x1A, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74, 0x07, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3,  // call +56 ... ret 1
+    0x32, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3,                                      // ret 0
+    0x48, 0x8B, 0xC1, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC,                                // +48: mov rax,rcx; ret
+    0x0F, 0xB6, 0x81, 0x00, 0x30, 0x00, 0x00, 0xC3};                               // +56: movzx eax,byte [rcx+3000h]; ret
 // Stand-in "set adrenaline" routine: starts like the game's, then stores min(value, max).
 __declspec(allocate(".survt")) __declspec(align(16)) static const unsigned char g_fakeAdrenalineCode[] = {
     0x40, 0x53,                                // push rbx
@@ -313,7 +350,7 @@ static int TorchCount() {
 }
 // "menu" scenario: which settings-menu page to show (0 = leave it to the menu).
 static int g_menuPage = 0;
-constexpr int kMenuPages = 12;  // pictures taken: Survival Mode's 11 pages and the Mod Menu's own
+constexpr int kMenuPages = 16;  // pictures taken: Survival Mode's 15 pages and the Mod Menu's own
 extern "C" __declspec(dllexport) int SurvivalTest_MenuPage() { return g_menuPage; }
 // "menu" scenario, the menu open during play: 1 = the editing view, 2 = the full view, 0 = leave it to the menu.
 static int g_menuView = 0;
@@ -678,44 +715,45 @@ int wmain(int argc, wchar_t** argv) {
             static int wSeen = 0;
             static unsigned padSeen = 0;
             const bool afterPages = mstep >= 5 + kMenuPages;
+            const double tp = t - (kMenuPages - 12) * 0.6;  // the times below were set with 12 page pictures
             auto say = [](const wchar_t* fmt, auto... a) { fwprintf(stdout, fmt, a...); fflush(stdout); };
             if (!afterPages) {
-            } else if (pstep == 0 && t > 15.9) { g_pausePageGone(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
-            else if (pstep == 1 && t > 16.0) { g_controlsBack(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
-            else if (pstep == 2 && t > 16.3) {
+            } else if (pstep == 0 && tp > 15.9) { g_pausePageGone(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
+            else if (pstep == 1 && tp > 16.0) { g_controlsBack(reinterpret_cast<uintptr_t>(g_eventObj)); ++pstep; }
+            else if (pstep == 2 && tp > 16.3) {
                 const RAWINPUT r = GameReadsRaw(RawMouse(30, 0));
                 say(L"[host] in play, menu closed: the game sees a mouse move of %ld (sent 30)\n", r.data.mouse.lLastX);
                 ++pstep;
-            } else if (pstep == 3 && t > 17.3) { Capture(base + L"_play.bmp"); ++pstep; }
-            else if (pstep == 4 && t > 17.4 && t < 17.9) {  // every frame: mouse, W held (repeats), pad A held
+            } else if (pstep == 3 && tp > 17.3) { Capture(base + L"_play.bmp"); ++pstep; }
+            else if (pstep == 4 && tp > 17.4 && tp < 17.9) {  // every frame: mouse, W held (repeats), pad A held
                 const long mx = sentX < 160 ? 4 : 0, my = mx / 2;
                 const RAWINPUT m = GameReadsRaw(RawMouse(mx, my));
                 sentX += mx, sentY += my, seenX += m.data.mouse.lLastX, seenY += m.data.mouse.lLastY;
                 wSeen += SeesPress(GameReadsRaw(RawKey('W', false)));
                 g_padHeld = 0x1000;  // A
                 padSeen |= GamePad();
-            } else if (pstep == 4 && t >= 17.9) {
+            } else if (pstep == 4 && tp >= 17.9) {
                 say(L"[host] in play, menu open: the game saw mouse %ld,%ld (sent %ld,%ld), %d W press(es), pad 0x%04X (A held)\n",
                     seenX, seenY, sentX, sentY, wSeen, padSeen);
                 g_padHeld = 0;
                 ++pstep;
-            } else if (pstep == 5 && t > 18.0) { Capture(base + L"_pointer.bmp"); ++pstep; }
-            else if (pstep == 6 && t > 18.05) { GameReadsRaw(RawMouse(125, -278)); ++pstep; }  // onto "Pointer speed during play"
-            else if (pstep == 7 && t > 18.8) { Capture(base + L"_type.bmp"); ++pstep; }
-            else if (pstep == 8 && t > 19.2) { g_menuView = 1; g_menuPage = 6; ++pstep; }  // Survival's Foods page (a long table)
-            else if (pstep == 9 && t > 19.3) { g_menuPage = 0; ++pstep; }
-            else if (pstep == 10 && t > 19.8) { Capture(base + L"_edit.bmp"); g_menuView = 0; ++pstep; }
-            else if (pstep == 11 && t > 19.85) { GameReadsRaw(RawMouse(-345, 574)); ++pstep; }  // onto the page
-            else if (pstep == 12 && t > 20.0) { GameReadsRaw(RawWheel(-WHEEL_DELTA)); ++pstep; }
-            else if (pstep == 13 && t > 20.3) { Capture(base + L"_wheel.bmp"); ++pstep; }
-            else if (pstep == 14 && t > 20.35) { GameReadsRaw(RawMouse(-314, -129)); ++pstep; }  // onto the "Effects" page button
-            else if (pstep == 15 && t > 20.6) { Capture(base + L"_tab.bmp"); ++pstep; }
-            else if (pstep == 16 && t > 21.2) {  // menu closed at 20.8 s; W still held since then
+            } else if (pstep == 5 && tp > 18.0) { Capture(base + L"_pointer.bmp"); ++pstep; }
+            else if (pstep == 6 && tp > 18.05) { GameReadsRaw(RawMouse(125, -278)); ++pstep; }  // onto "Pointer speed during play"
+            else if (pstep == 7 && tp > 18.8) { Capture(base + L"_type.bmp"); ++pstep; }
+            else if (pstep == 8 && tp > 19.2) { g_menuView = 1; g_menuPage = 7; ++pstep; }  // Survival's Foods page (a long table)
+            else if (pstep == 9 && tp > 19.3) { g_menuPage = 0; ++pstep; }
+            else if (pstep == 10 && tp > 19.8) { Capture(base + L"_edit.bmp"); g_menuView = 0; ++pstep; }
+            else if (pstep == 11 && tp > 19.85) { GameReadsRaw(RawMouse(-345, 574)); ++pstep; }  // onto the page
+            else if (pstep == 12 && tp > 20.0) { GameReadsRaw(RawWheel(-WHEEL_DELTA)); ++pstep; }
+            else if (pstep == 13 && tp > 20.3) { Capture(base + L"_wheel.bmp"); ++pstep; }
+            else if (pstep == 14 && tp > 20.35) { GameReadsRaw(RawMouse(-314, -129)); ++pstep; }  // onto the "Effects" page button
+            else if (pstep == 15 && tp > 20.6) { Capture(base + L"_tab.bmp"); ++pstep; }
+            else if (pstep == 16 && tp > 21.2) {  // menu closed at 20.8 s; W still held since then
                 const bool held = SeesPress(GameReadsRaw(RawKey('W', false)));
                 say(L"[host] after closing: W still held from before %ls\n", held ? L"REACHES the game (FAIL)" : L"stays hidden (OK)");
                 ++pstep;
-            } else if (pstep == 17 && t > 21.4) { GameReadsRaw(RawKey('W', true)); ++pstep; }
-            else if (pstep == 18 && t > 21.6) {
+            } else if (pstep == 17 && tp > 21.4) { GameReadsRaw(RawKey('W', true)); ++pstep; }
+            else if (pstep == 18 && tp > 21.6) {
                 const bool w = SeesPress(GameReadsRaw(RawKey('W', false)));
                 const RAWINPUT m = GameReadsRaw(RawMouse(30, 0));
                 g_padHeld = 0x1000;
@@ -726,11 +764,11 @@ int wmain(int argc, wchar_t** argv) {
                 GameReadsRaw(RawKey('W', true));
                 ++pstep;
             }
-            g_keyHeld = (t > 5.5 && t < 5.8) || (afterPages && ((t > 15.4 && t < 15.6) || (t > 16.8 && t < 17.0) || (t > 20.8 && t < 21.0)))
+            g_keyHeld = (t > 5.5 && t < 5.8) || (afterPages && ((tp > 15.4 && tp < 15.6) || (tp > 16.8 && tp < 17.0) || (tp > 20.8 && tp < 21.0)))
                             ? VK_END
-                        : afterPages && ((t > 18.2 && t < 18.25) || (t > 18.35 && t < 18.4) || (t > 20.4 && t < 20.45)) ? VK_LBUTTON  // double-click, page button
-                        : afterPages && t > 18.5 && t < 18.55 ? VK_NUMPAD2   // typed into the box (no Windows message: the menu reads it)
-                        : afterPages && t > 18.9 && t < 18.95 ? VK_ESCAPE    // cancels the typing, not the menu
+                        : afterPages && ((tp > 18.2 && tp < 18.25) || (tp > 18.35 && tp < 18.4) || (tp > 20.4 && tp < 20.45)) ? VK_LBUTTON  // double-click, page button
+                        : afterPages && tp > 18.5 && tp < 18.55 ? VK_NUMPAD2   // typed into the box (no Windows message: the menu reads it)
+                        : afterPages && tp > 18.9 && tp < 18.95 ? VK_ESCAPE    // cancels the typing, not the menu
                                                                                               : 0;
         }
         if (padTest) {
@@ -1036,12 +1074,7 @@ int wmain(int argc, wchar_t** argv) {
             static int hstep = 0;
             if (!g_playerData && t > 1.0) {
                 SetupFakePlayer();
-                // The game's water block (found by its shape): FF x8, two 1.0f at +0x28, 0.6f at +0x34, flag at +0x3F.
-                memset(g_character + 0x910, 0xFF, 8);
-                const float one = 1.0f, six = 0.6f;
-                memcpy(g_character + 0x938, &one, 4);
-                memcpy(g_character + 0x93C, &one, 4);
-                memcpy(g_character + 0x944, &six, 4);
+                PlantFakeFire();  // the water flags, past 0x2000 into the character
             }
             // A fast travel: loading starts at 3 s, the player arrives 2.7 km away and moves at 6.5 s.
             if (hstep == 0 && t > 3.0) { g_loadStart(reinterpret_cast<uintptr_t>(g_eventObj)); ++hstep; }
@@ -1050,7 +1083,14 @@ int wmain(int argc, wchar_t** argv) {
             else if (hstep == 2 && t > 8.8) { Capture(base + L"_travel_draining.bmp"); ++hstep; }
             else if (hstep == 3 && t > 11.0) { Capture(base + L"_travel_done.bmp"); ++hstep; }
             else if (hstep == 4 && t > 16.0) { g_bag[5].count += 7; ++hstep; }  // a looted animal: +7 leather (after the settle wait's bite)
-            else if (hstep == 5 && t > 17.0) { g_character[0x94F] = 1; ++hstep; }  // swimming (the game's in-water flag)
+            // A dialogue from 11.5 to 12.5 s (the game's state): the bars, the waterskin and the lines must go.
+            static int tstep = 0;
+            if (tstep == 0 && t > 11.5) { g_character[kFakeTalking] = *static_cast<const volatile unsigned char*>(g_fakeInDialogue) == 0x48 ? 1 : 0; ++tstep; }
+            else if (tstep == 1 && t > 12.0) { Capture(base + L"_talk.bmp"); ++tstep; }
+            else if (tstep == 2 && t > 12.5) { g_character[kFakeTalking] = 0; ++tstep; }
+            static bool skinShot = false;  // the HUD waterskin at 4/5 sips (after the sip at 15.5 s)
+            if (!skinShot && t > 16.8) { Capture(base + L"_skin.bmp"); skinShot = true; }
+            else if (hstep == 5 && t > 17.0) { g_character[kFakeFlagLow] = g_character[kFakeFlagHigh] = 1; ++hstep; }  // swimming
             else if (hstep == 6 && t > 20.0) { g_bag[5].count += 3; g_bag[4].count += 40; ++hstep; }  // a chest: leather + drachmae
             else if (hstep == 7 && t > 22.0) { Capture(base + L"_starving.bmp"); ++hstep; }
             // F8 (Food +30) at 30 s; J (drink: a sip on land at 15.5 s, a refill in the water at 18 s).

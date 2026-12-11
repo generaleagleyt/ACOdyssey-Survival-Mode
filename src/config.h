@@ -37,6 +37,7 @@ struct Config {
     bool restoreOnDeath = true;       // when you die, the game reloads the latest save from memory (no file read)
 
     // [Drain] hours of played time for a full meter to reach empty
+    bool needs = true;  // 0 = no Food, Drink and Energy at all: no bars, no drain, and nothing that uses them
     float foodHours = 0.5f;
     float drinkHours = 0.5f;
     float energyHours = 0.6f;
@@ -66,8 +67,11 @@ struct Config {
     unsigned hudTextColor = 0xF0E6D2;
     float hudToastSeconds = 6.0f;
     bool hudStatus = true;  // lasting lines under the bars: each penalty now active, its cause and its effect
+    bool hudWaterSkin = true;        // the waterskin right of the bars, filled by the sips left
+    float hudWaterSkinSize = 0.0456f; // its height (share of screen height)
     bool hudHideInMenus = true;   // hide the bars and the pack while a game menu or the Esc menu is open
     bool hudHideInShops = false;  // also hide them in a merchant's shop
+    bool hudHideInDialogues = true;  // hide the bars, the waterskin and the status lines while the player talks
     bool hudHideWhileLoading = true;  // hide them on loading screens
     float hudLoadingMinSeconds = 3.0f;  // fallback: after this long, the character walking ends a loading screen
     float hudLoadingEndDelay = 1.5f;    // seconds after the game hands back control before the bars return

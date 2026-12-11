@@ -37,6 +37,10 @@ const wchar_t* kDefaultIni =
     L"RestoreOnDeath=1\r\n"
     L"\r\n"
     L"[Drain]\r\n"
+    L"; 1 = Food, Drink and Energy (the bars). 0 = none of them, and nothing that uses them (low-meter effects,\r\n"
+    L"; meditation, eating, shops, the waterskin and pack, fast-travel costs); torches, hunting, spoilage and\r\n"
+    L"; [Travel] AllowFastTravel still work\r\n"
+    L"Enabled=1\r\n"
     L"; hours of play for a full meter to empty\r\n"
     L"FoodHours=0.5\r\n"
     L"DrinkHours=0.5\r\n"
@@ -75,10 +79,17 @@ const wchar_t* kDefaultIni =
     L"; 1 = while a low need is costing you something, a line under the bars says which need and what it does\r\n"
     L"; (it stays until you eat, drink or rest)\r\n"
     L"StatusLines=1\r\n"
+    L"; 1 = the waterskin right of the bars; its water level shows the sips left\r\n"
+    L"WaterSkin=1\r\n"
+    L"; its height (share of the screen height)\r\n"
+    L"WaterSkinSize=0.0456\r\n"
     L"; 1 = hide the bars and the pack while a game menu (map, inventory...) or the Esc menu is open\r\n"
     L"HideInMenus=1\r\n"
     L"; 1 = also hide them in a merchant's shop\r\n"
     L"HideInShops=0\r\n"
+    L"; 1 = hide the bars, the waterskin and the lines under them during dialogues (the game says when you talk;\r\n"
+    L"; messages wait until the dialogue is over)\r\n"
+    L"HideInDialogues=1\r\n"
     L"; 1 = hide them on loading screens (the meters also pause there when PauseInMenus=1)\r\n"
     L"HideWhileLoading=1\r\n"
     L"; after a loading screen the bars return this many seconds after the game gives you control back\r\n"
@@ -689,6 +700,7 @@ const std::vector<Setting> kSettings = {
     {.section = L"General", .key = L"PauseInMenus", .kind = Kind::Bool, .b = &Config::pauseInMenus},
     {.section = L"Saves", .key = L"RestoreOnDeath", .kind = Kind::Bool, .b = &Config::restoreOnDeath},
     {.section = L"Keys", .key = L"ToggleHud", .kind = Kind::Key, .i = &Config::keyToggleHud},
+    {.section = L"Drain", .key = L"Enabled", .kind = Kind::Bool, .b = &Config::needs},
     {.section = L"Drain", .key = L"FoodHours", .kind = Kind::Float, .f = &Config::foodHours, .lo = 0.0001f, .hi = 1000},
     {.section = L"Drain", .key = L"DrinkHours", .kind = Kind::Float, .f = &Config::drinkHours, .lo = 0.0001f, .hi = 1000},
     {.section = L"Drain", .key = L"EnergyHours", .kind = Kind::Float, .f = &Config::energyHours, .lo = 0.0001f, .hi = 1000},
@@ -762,8 +774,11 @@ const std::vector<Setting> kSettings = {
     {.section = L"Pack", .key = L"OpenKey", .kind = Kind::Key, .i = &Config::keyPackOpen},
     {.section = L"HUD", .key = L"Visible", .kind = Kind::Bool, .b = &Config::hudVisible},
     {.section = L"HUD", .key = L"StatusLines", .kind = Kind::Bool, .b = &Config::hudStatus},
+    {.section = L"HUD", .key = L"WaterSkin", .kind = Kind::Bool, .b = &Config::hudWaterSkin},
+    {.section = L"HUD", .key = L"WaterSkinSize", .kind = Kind::Float, .f = &Config::hudWaterSkinSize, .lo = 0.01f, .hi = 0.3f},
     {.section = L"HUD", .key = L"HideInMenus", .kind = Kind::Bool, .b = &Config::hudHideInMenus},
     {.section = L"HUD", .key = L"HideInShops", .kind = Kind::Bool, .b = &Config::hudHideInShops},
+    {.section = L"HUD", .key = L"HideInDialogues", .kind = Kind::Bool, .b = &Config::hudHideInDialogues},
     {.section = L"HUD", .key = L"HideWhileLoading", .kind = Kind::Bool, .b = &Config::hudHideWhileLoading},
     {.section = L"HUD", .key = L"X", .kind = Kind::Float, .f = &Config::hudX, .lo = 0, .hi = 1},
     {.section = L"HUD", .key = L"Y", .kind = Kind::Float, .f = &Config::hudY, .lo = 0, .hi = 1},

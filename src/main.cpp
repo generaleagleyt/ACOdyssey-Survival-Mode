@@ -12,13 +12,14 @@
 #include "inventory.h"
 #include "effects.h"
 #include "fasttravel.h"
+#include "gamestates.h"
 #include "player.h"
 #include "survivalevents.h"
 #include "torches.h"
 #include "startup.h"
 #include "survival.h"
 
-#define SURVIVAL_VERSION "0.3.0"
+#define SURVIVAL_VERSION "0.3.1"
 
 namespace {
 
@@ -53,6 +54,7 @@ DWORD WINAPI InitThread(LPVOID) {
     startup::HookSetupLock hookLock;
     inventory::Init();
     player::Init();
+    gamestates::Init();  // "is the player in a dialogue?" (the bars hide in dialogues)
     input::Install();  // Energy effects keep keys from the game
     gamepad::Install();  // eat/drink combos on a gamepad
     fasttravel::Install();
